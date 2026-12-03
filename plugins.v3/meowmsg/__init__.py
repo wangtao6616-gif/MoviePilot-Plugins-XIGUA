@@ -81,7 +81,7 @@ class MeoWMsg(_PluginBase):
     plugin_name = "MeoW消息通知"
     plugin_desc = "适配 MoviePilot V3：实探海报比例智能双布局、锁屏净化、原位切图、详情历史与智能体联动。"
     plugin_icon = "MeoW_A.png"
-    plugin_version = "2.3.1"
+    plugin_version = "2.4.0"
     plugin_author = "XIGUA"
     author_url = "https://github.com/wangtao6616-gif"
     plugin_config_prefix = "meowmsg_"
@@ -437,9 +437,9 @@ class MeoWMsg(_PluginBase):
                                             "type": "info",
                                             "variant": "tonal",
                                             "text": (
-                                                "v2.3.1 智能双布局已就绪：发送前自动探测图片真实比例（仅读前 32KB），"
+                                                "v2.4.0 智能双布局已就绪：发送前自动探测图片真实比例（仅读前 32KB），"
                                                 "竖版海报走左图右文、横版剧照走上图下文，点配图在卡片内原位切换不跳黑屏；"
-                                                "同时完整支持 V3 详情页、仪表板、工作流与 AI 智能体工具 send_meow_notice。"
+                                                "详情页可一键清空最近推送记录；同时完整支持 V3 仪表板、工作流与 AI 智能体工具 send_meow_notice。"
                                             ),
                                         },
                                     }
@@ -595,6 +595,39 @@ class MeoWMsg(_PluginBase):
                 )
             history_body = [
                 {
+                    "component": "div",
+                    "props": {"class": "d-flex align-center justify-space-between mb-2"},
+                    "content": [
+                        {
+                            "component": "span",
+                            "props": {"class": "text-caption text-medium-emphasis"},
+                            "text": f"共 {len(history)} 条，最多保留 {HISTORY_LIMIT} 条",
+                        },
+                        {
+                            "component": "VBtn",
+                            "props": {
+                                "size": "small",
+                                "color": "error",
+                                "variant": "tonal",
+                                "prepend-icon": "mdi-delete-sweep",
+                                "onclick": (
+                                    "function(e) {"
+                                    " if (!confirm('确定清空最近推送记录吗？累计成功/失败统计会保留。')) return;"
+                                    " window.MoviePilotAPI.post('plugin/MeoWMsg/history/clear', {})"
+                                    ".then(function(r) {"
+                                    " if (r && r.success === false) { alert(r.message || '清理失败'); return; }"
+                                    " alert('已清空最近推送记录');"
+                                    " location.reload();"
+                                    " })"
+                                    ".catch(function(err) { console.error(err); alert('清理失败，请查看插件日志'); })"
+                                    " }"
+                                ),
+                            },
+                            "text": "清空记录",
+                        },
+                    ],
+                },
+                {
                     "component": "VTable",
                     "props": {"hover": True, "density": "comfortable"},
                     "content": [
@@ -737,6 +770,14 @@ class MeoWMsg(_PluginBase):
                 "description": "返回插件运行状态、累计成功/失败计数及最近推送记录",
             },
             {
+                "path": "/history/clear",
+                "endpoint": self.api_clear_history,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "清空最近推送记录",
+                "description": "清空详情页的推送历史，累计成功/失败统计保留",
+            },
+            {
                 "path": "/send",
                 "endpoint": self.api_send,
                 "methods": ["POST"],
@@ -758,6 +799,12 @@ class MeoWMsg(_PluginBase):
                 "history": self._load_history(),
             },
         )
+
+    def api_clear_history(self) -> Response:
+        """清空最近推送记录，累计成功/失败统计保留。"""
+        self.save_data("history", [])
+        logger.info("MeoW 最近推送记录已清空")
+        return Response(success=True, message="已清空最近推送记录")
 
     def api_send(self, body: MeoWSendRequest) -> Response:
         if not self.get_state():
