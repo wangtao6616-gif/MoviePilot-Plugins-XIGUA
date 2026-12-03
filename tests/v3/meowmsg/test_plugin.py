@@ -1,6 +1,7 @@
 """MeoW 消息通知插件测试。"""
 
 import json
+import time
 from typing import Any
 
 from app.plugins.meowmsg import MeoWMsg, endpoint, message_type
@@ -26,7 +27,7 @@ def test_plugin_metadata() -> None:
     """插件元数据应与市场索引保持一致。"""
     plugin = _make_plugin()
     assert plugin.plugin_name == "MeoW消息通知"
-    assert plugin.plugin_version == "2.5.0"
+    assert plugin.plugin_version == "2.6.0"
     assert plugin.plugin_author == "XIGUA"
     assert plugin.author_url == "https://github.com/wangtao6616-gif"
     assert plugin.plugin_icon == "MeoW_A.png"
@@ -94,6 +95,7 @@ def test_init_plugin_normalizes_config() -> None:
             "image_priority": "unknown",
             "card_width": "999",
             "html_height": "-5",
+            "undo_minutes": "abc",
             "icon_url": "javascript:alert(1)",
         }
     )
@@ -105,6 +107,7 @@ def test_init_plugin_normalizes_config() -> None:
     assert plugin._image_priority == "poster"
     assert plugin._card_width == 500
     assert plugin._html_height == 0
+    assert plugin._undo_minutes == 10  # 非法值回落到默认撤销窗口
     assert plugin._icon_url.startswith("https://")
 
 
@@ -119,6 +122,7 @@ def test_get_form_defaults() -> None:
     assert defaults["render_mode"] == "auto"
     assert defaults["card_width"] == 260
     assert defaults["html_height"] == 0
+    assert defaults["undo_minutes"] == 10
 
 
 def test_get_api_routes() -> None:
@@ -147,6 +151,15 @@ def _record(title: str) -> dict[str, Any]:
     }
 
 
+def _backup(items: list[dict[str, Any]], *, age_seconds: float = 0) -> dict[str, Any]:
+    """构造一条清空备份，可指定其产生时间以模拟撤销窗口。"""
+    return {
+        "time": "2026-12-03 10:00:00",
+        "ts": time.time() - age_seconds,
+        "items": items,
+    }
+
+
 def _stateful_plugin(history: list[dict[str, Any]] | None = None) -> MeoWMsg:
     """构造带内存数据存储的插件实例，便于验证清理与撤销。"""
     plugin = _make_plugin()
@@ -171,12 +184,13 @@ def test_api_clear_history_creates_undo_backup() -> None:
     assert isinstance(backup, dict)
     assert [item["title"] for item in backup["items"]] == ["a", "b"]
     assert backup["time"]
+    assert backup["ts"] > 0
 
 
 def test_api_clear_history_without_records_is_noop() -> None:
     """没有记录时不写入，也不覆盖已有备份。"""
     plugin = _stateful_plugin([])
-    plugin.store["history_backup"] = {"time": "t", "items": [_record("old")]}
+    plugin.store["history_backup"] = _backup([_record("old")])
 
     response = plugin.api_clear_history()
 
@@ -186,10 +200,22 @@ def test_api_clear_history_without_records_is_noop() -> None:
     assert plugin.store["history_backup"]["items"][0]["title"] == "old"  # type: ignore[index]
 
 
+def test_api_clear_history_respects_zero_undo_window() -> None:
+    """撤销窗口为 0 时清空即彻底删除，不保留备份。"""
+    plugin = _stateful_plugin([_record("a")])
+    plugin._undo_minutes = 0
+
+    response = plugin.api_clear_history()
+
+    assert response.success is True
+    assert "history_backup" not in plugin.store
+    assert plugin.store["history"] == []
+
+
 def test_api_restore_history_merges_backup() -> None:
     """撤销清空把备份合并回历史，并清除备份。"""
     plugin = _stateful_plugin([_record("new")])
-    plugin.store["history_backup"] = {"time": "2026-12-03 09:00:00", "items": [_record("old")]}
+    plugin.store["history_backup"] = _backup([_record("old")])
 
     response = plugin.api_restore_history()
 
@@ -198,14 +224,16 @@ def test_api_restore_history_merges_backup() -> None:
     assert "history_backup" not in plugin.store
 
 
-def test_api_restore_history_without_backup_fails() -> None:
-    """没有备份时撤销返回失败。"""
-    plugin = _stateful_plugin([])
+def test_api_restore_history_after_undo_window_fails() -> None:
+    """超过撤销窗口后备份被清理，撤销失败。"""
+    plugin = _stateful_plugin([_record("new")])
+    plugin.store["history_backup"] = _backup([_record("old")], age_seconds=11 * 60)
 
     response = plugin.api_restore_history()
 
     assert response.success is False
     assert "没有可恢复" in response.message
+    assert "history_backup" not in plugin.store
 
 
 def test_get_page_offers_undo_after_clear() -> None:
@@ -214,7 +242,7 @@ def test_get_page_offers_undo_after_clear() -> None:
     data = {
         "stats": {"success": 3, "failed": 0, "last_time": "2026-12-03 10:00:00"},
         "history": [],
-        "history_backup": {"time": "2026-12-03 10:00:00", "items": [_record("a")]},
+        "history_backup": _backup([_record("a")]),
     }
     plugin.get_data = lambda key: data.get(key)  # type: ignore[method-assign]
 
@@ -223,6 +251,23 @@ def test_get_page_offers_undo_after_clear() -> None:
     assert "撤销清空" in text
     assert '"/plugin/MeoWMsg/history/restore"' in text
     assert "清空记录" not in text
+    assert "10 分钟内" in text
+
+
+def test_get_page_hides_undo_after_window() -> None:
+    """撤销窗口过期后详情页不再出现撤销入口。"""
+    plugin = _make_plugin()
+    data = {
+        "stats": {"success": 3, "failed": 0, "last_time": "2026-12-03 10:00:00"},
+        "history": [],
+        "history_backup": _backup([_record("a")], age_seconds=11 * 60),
+    }
+    plugin.get_data = lambda key: data.get(key)  # type: ignore[method-assign]
+
+    text = json.dumps(plugin.get_page(), ensure_ascii=False)
+
+    assert "撤销清空" not in text
+    assert "/history/restore" not in text
 
 
 def test_get_page_includes_clear_action() -> None:

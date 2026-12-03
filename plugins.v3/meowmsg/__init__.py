@@ -32,6 +32,8 @@ from .notice import (
 DEFAULT_SERVER = "https://api.chuckfang.com"
 HISTORY_LIMIT = 30
 HISTORY_BACKUP_KEY = "history_backup"
+# 清空后的撤销窗口（分钟），超过后备份自动丢弃；配置为 0 表示清空即彻底删除
+HISTORY_UNDO_MINUTES = 10
 
 
 def endpoint(server: str, nickname: str) -> str:
@@ -82,7 +84,7 @@ class MeoWMsg(_PluginBase):
     plugin_name = "MeoW消息通知"
     plugin_desc = "适配 MoviePilot V3：实探海报比例智能双布局、锁屏净化、原位切图、详情历史与智能体联动。"
     plugin_icon = "MeoW_A.png"
-    plugin_version = "2.5.0"
+    plugin_version = "2.6.0"
     plugin_author = "XIGUA"
     author_url = "https://github.com/wangtao6616-gif"
     plugin_config_prefix = "meowmsg_"
@@ -100,6 +102,7 @@ class MeoWMsg(_PluginBase):
     _image_priority = "poster"
     _card_width = DEFAULT_CARD_WIDTH
     _html_height = 0
+    _undo_minutes = HISTORY_UNDO_MINUTES
     _icon_url = MP_ICON
     _test_scheduled = False
 
@@ -136,6 +139,11 @@ class MeoWMsg(_PluginBase):
             self._html_height = max(0, int(config.get("html_height") or 0))
         except (TypeError, ValueError):
             self._html_height = 0
+
+        try:
+            self._undo_minutes = max(0, min(1440, int(config.get("undo_minutes", HISTORY_UNDO_MINUTES))))
+        except (TypeError, ValueError):
+            self._undo_minutes = HISTORY_UNDO_MINUTES
 
         self._icon_url = web_url(config.get("icon_url")) or MP_ICON
 
@@ -423,6 +431,23 @@ class MeoWMsg(_PluginBase):
                                     }
                                 ],
                             },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "undo_minutes",
+                                            "label": "清空记录撤销窗口（分钟）",
+                                            "type": "number",
+                                            "placeholder": str(HISTORY_UNDO_MINUTES),
+                                            "hint": "清空后可在该时间内撤销；填 0 表示清空即彻底删除",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
                         ],
                     },
                     {
@@ -438,9 +463,9 @@ class MeoWMsg(_PluginBase):
                                             "type": "info",
                                             "variant": "tonal",
                                             "text": (
-                                                "v2.5.0 智能双布局已就绪：发送前自动探测图片真实比例（仅读前 32KB），"
+                                                "v2.6.0 智能双布局已就绪：发送前自动探测图片真实比例（仅读前 32KB），"
                                                 "竖版海报走左图右文、横版剧照走上图下文，点配图在卡片内原位切换不跳黑屏；"
-                                                "详情页可一键清空推送记录并撤销；同时完整支持 V3 仪表板、工作流与 AI 智能体工具 send_meow_notice。"
+                                                "详情页清空记录后可限时撤销；同时完整支持 V3 仪表板、工作流与 AI 智能体工具 send_meow_notice。"
                                             ),
                                         },
                                     }
@@ -462,6 +487,7 @@ class MeoWMsg(_PluginBase):
             "image_priority": "poster",
             "card_width": DEFAULT_CARD_WIDTH,
             "html_height": 0,
+            "undo_minutes": HISTORY_UNDO_MINUTES,
             "icon_url": MP_ICON,
         }
 
@@ -483,12 +509,25 @@ class MeoWMsg(_PluginBase):
         return history if isinstance(history, list) else []
 
     def _load_backup(self) -> Optional[dict[str, Any]]:
-        """读取最近一次清空留下的备份，用于详情页撤销。"""
+        """读取撤销窗口内的清空备份；过期的备份会被立即清理。"""
         backup = self.get_data(HISTORY_BACKUP_KEY)
         if not isinstance(backup, dict):
             return None
         items = backup.get("items")
         if not isinstance(items, list) or not items:
+            self.del_data(HISTORY_BACKUP_KEY)
+            return None
+        try:
+            created = float(backup.get("ts") or 0)
+        except (TypeError, ValueError):
+            created = 0
+        expired = (
+            self._undo_minutes <= 0
+            or not created
+            or datetime.now().timestamp() - created > self._undo_minutes * 60
+        )
+        if expired:
+            self.del_data(HISTORY_BACKUP_KEY)
             return None
         return {"time": str(backup.get("time") or "-"), "items": items}
 
@@ -608,7 +647,10 @@ class MeoWMsg(_PluginBase):
 
         caption = f"共 {len(history)} 条，最多保留 {HISTORY_LIMIT} 条"
         if backup:
-            caption = f"{caption} · 上次清空于 {backup['time']}，{len(backup['items'])} 条可撤销"
+            caption = (
+                f"{caption} · 上次清空于 {backup['time']}，"
+                f"{len(backup['items'])} 条可撤销（{self._undo_minutes} 分钟内）"
+            )
         toolbar = {
             "component": "div",
             "props": {"class": "d-flex align-center justify-space-between flex-wrap gap-2 mb-2"},
@@ -691,16 +733,19 @@ class MeoWMsg(_PluginBase):
             ]
         else:
             history_body = [toolbar] if backup else []
+            empty_text = (
+                "暂无推送记录。可点「撤销清空」恢复上次清理的内容，"
+                "或在设置中打开「保存后发送图文测试」验证连通性。"
+                if backup
+                else "暂无推送记录。可在设置中打开「保存后发送图文测试」验证连通性。"
+            )
             history_body.append(
                 {
                     "component": "VAlert",
                     "props": {
                         "type": "info",
                         "variant": "tonal",
-                        "text": (
-                            "暂无推送记录。可点「撤销清空」恢复上次清理的内容，"
-                            "或在设置中打开「保存后发送图文测试」验证连通性。"
-                        ),
+                        "text": empty_text,
                     },
                 }
             )
@@ -852,21 +897,37 @@ class MeoWMsg(_PluginBase):
         )
 
     def api_clear_history(self) -> Response:
-        """清空最近推送记录：保留累计统计，并留下一次可撤销的备份。"""
+        """清空最近推送记录：累计统计保留；撤销窗口内保留一次备份。"""
         history = self._load_history()
         if not history:
             return Response(success=True, message="暂无推送记录，无需清理")
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        self.save_data(HISTORY_BACKUP_KEY, {"time": now, "items": history[:HISTORY_LIMIT]})
+        now = datetime.now()
+        self.del_data(HISTORY_BACKUP_KEY)
+        if self._undo_minutes > 0:
+            self.save_data(
+                HISTORY_BACKUP_KEY,
+                {
+                    "time": now.strftime("%Y-%m-%d %H:%M:%S"),
+                    "ts": now.timestamp(),
+                    "items": history[:HISTORY_LIMIT],
+                },
+            )
         self.save_data("history", [])
-        logger.info(f"MeoW 最近推送记录已清空，{len(history)} 条可在详情页撤销")
-        return Response(success=True, message=f"已清空 {len(history)} 条推送记录，可在详情页撤销")
+        logger.info(f"MeoW 最近推送记录已清空，{len(history)} 条")
+        if self._undo_minutes > 0:
+            message = f"已清空 {len(history)} 条推送记录，{self._undo_minutes} 分钟内可撤销"
+        else:
+            message = f"已清空 {len(history)} 条推送记录"
+        return Response(success=True, message=message)
 
     def api_restore_history(self) -> Response:
-        """撤销最近一次清空，把备份记录合并回推送历史。"""
+        """撤销最近一次清空；超过撤销窗口或没有备份时返回失败。"""
         backup = self._load_backup()
         if not backup:
-            return Response(success=False, message="没有可恢复的推送记录")
+            return Response(
+                success=False,
+                message=f"没有可恢复的推送记录（撤销窗口 {self._undo_minutes} 分钟）",
+            )
         merged = (self._load_history() + backup["items"])[:HISTORY_LIMIT]
         self.save_data("history", merged)
         self.del_data(HISTORY_BACKUP_KEY)
