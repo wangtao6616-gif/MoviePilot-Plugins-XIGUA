@@ -1,9 +1,10 @@
-"""将 MoviePilot V3 的消息内容转换为 MeoW 的 JSON 和查询参数（v2.3.1 精简防超长双布局版）。"""
+"""将 MoviePilot V3 的消息内容转换为 MeoW 通知和图文卡片。"""
 
 from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from html import escape
+from math import ceil
 from pathlib import PureWindowsPath
 import struct
 import threading
@@ -16,7 +17,13 @@ from app.sdk.network import RequestUtils
 
 MP_ICON = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/v3/public/android-chrome-192x192.png"
 DEFAULT_CARD_WIDTH = 260
-_HTML_MSG_BUDGET = 1450  # 远低于 MeoW ~2KB 限制，防止触发 413 导致退化为纯文本摘要
+DEFAULT_BODY_FONT_SIZE = 11
+MIN_BODY_FONT_SIZE = 9
+MAX_BODY_FONT_SIZE = 20
+_LINE_HEIGHT = 1.45
+_POSTER_GAP_VW = 3
+_DEFAULT_FONT_VW = round(100 * DEFAULT_BODY_FONT_SIZE / DEFAULT_CARD_WIDTH, 2)
+_HTML_MSG_BUDGET = 1450  # UTF-16 代码单元，给消息包中的另一份正文、标题与链接留出空间
 _RATIO_CACHE_LIMIT = 256
 _RATIO_CACHE: OrderedDict[str, float] = OrderedDict()
 _RATIO_LOCK = threading.Lock()
@@ -34,6 +41,14 @@ def as_mapping(value: Any) -> Mapping:
 def clean(value: Any) -> str:
     """仅将字符串作为消息文本处理。"""
     return value.strip() if isinstance(value, str) else ""
+
+
+def normalize_body_font_size(value: Any) -> int:
+    """读取配置表单保存的整数字号，兼容尚无此字段的旧配置。"""
+    try:
+        return max(MIN_BODY_FONT_SIZE, min(MAX_BODY_FONT_SIZE, int(value)))
+    except (ValueError, TypeError, OverflowError):
+        return DEFAULT_BODY_FONT_SIZE
 
 
 def web_url(value: Any, *, relative: bool = False) -> str:
@@ -202,30 +217,63 @@ def probe_image_ratio(url: str, *, hint: str = "", timeout: float = 1.5) -> floa
 # ----------------------------------------------------------------------
 # 按需精简 CSS + 精准高度估算 + 极简防超长渲染
 # ----------------------------------------------------------------------
-def _line_width(line: str) -> int:
-    return sum(1 if ord(ch) < 128 else 2 for ch in line)
+def _line_width(line: str) -> float:
+    """以半个字号为单位估宽。西文字母平均略宽于半个字号，长链接需计入这部分宽度。"""
+    return sum(1.1 if ch.isascii() else 2 for ch in line)
 
 
-def _estimate_lines(text: str, cols: int) -> int:
-    total = 0
-    for line in text.splitlines() or [""]:
-        width = _line_width(line)
-        total += max(1, (width + cols - 1) // cols)
-    return total
+def _text_height_vw(
+    sections: list[tuple[str, str]], font_vw: float, width_vw: float = 100,
+    beside_poster_vw: float = float("inf"),
+) -> float:
+    """按当前字号估算换行。越过浮动海报底边后，每行可用整张卡片的宽度。"""
+    narrow_cols = max(1, int(2 * width_vw / font_vw))
+    full_cols = max(1, int(200 / font_vw))
+    height = 0.0
+    for index, (heading, content) in enumerate(sections):
+        if index:
+            height += 2
+        for part_index, part in enumerate((heading, content)):
+            if part_index and heading and content:
+                height += 0.6
+            for line in part.splitlines():
+                remaining = max(1, _line_width(line))
+                while remaining > 0:
+                    remaining -= narrow_cols if height < beside_poster_vw else full_cols
+                    height += font_vw * _LINE_HEIGHT
+    return height
 
 
-def _estimate_sections_vw(sections: list[tuple[str, str]], *, portrait: bool) -> float:
-    h_cols, b_cols = (24, 25) if portrait else (35, 37)
-    h_line, b_line = (7.4, 7.6) if portrait else (7.7, 8.0)
-    total = 0.0
-    for idx, (heading, content) in enumerate(sections):
-        if heading:
-            total += _estimate_lines(heading, h_cols) * h_line + 0.8
-        if content:
-            total += _estimate_lines(content, b_cols) * b_line
-        if idx < len(sections) - 1:
-            total += 2.0
-    return total
+@dataclass(frozen=True)
+class _CardBody:
+    """用同一组 vw 尺寸生成海报样式和 MeoW 的显示高度。"""
+
+    height: float
+    poster_width: float = 0
+    poster_height: float = 0
+    wrap: bool = False
+
+
+def _measure_body(layout: str, ratio: float, sections: list[tuple[str, str]], font_vw: float) -> _CardBody:
+    """短文配等比例缩略海报，长文在海报下方恢复整行宽度。"""
+    if layout == "portrait":
+        ratio = max(ratio, 0.35)
+        max_height = min(30 / ratio, 54)
+        side_width = 100 - max_height * ratio - _POSTER_GAP_VW
+        text_height = _text_height_vw(sections, font_vw, side_width)
+        # 短消息留一张可辨认的缩略图，普通长度的海报随文案等比收放。
+        poster_height = min(max_height, max(26, text_height)) if sections else max_height
+        poster_width = poster_height * ratio
+        text_height = _text_height_vw(sections, font_vw, 100 - poster_width - _POSTER_GAP_VW, poster_height)
+        # 还有一整行余量才居中，接近底边时由客户端自然绕排，兼容不同设备的字体度量。
+        wrap = text_height + font_vw * _LINE_HEIGHT > poster_height
+        return _CardBody(max(poster_height, text_height), poster_width, poster_height, wrap)
+
+    text_height = _text_height_vw(sections, font_vw)
+    if layout == "landscape":
+        poster_height = min(100 / max(ratio, 0.35), 66)
+        return _CardBody(poster_height + 2.4 + text_height, 100, poster_height)
+    return _CardBody(text_height)
 
 
 def estimate_html_height(
@@ -237,8 +285,9 @@ def estimate_html_height(
     has_extra_image: bool = False,
     card_width: int = DEFAULT_CARD_WIDTH,
     fixed_height: int = 0,
+    font_vw: float = _DEFAULT_FONT_VW,
 ) -> int:
-    """按 vw 布局比例与参考卡片宽度精准计算 MeoW htmlHeight。"""
+    """按卡片实际使用的字号、正文、海报及按钮估算 MeoW htmlHeight。"""
     if fixed_height and fixed_height > 0:
         return max(100, min(1200, int(fixed_height)))
 
@@ -246,23 +295,12 @@ def estimate_html_height(
     total_actions = button_count + (1 if has_extra_image else 0)
     action_vw = (2.4 + ((total_actions + 1) // 2) * 9.5) if total_actions > 0 else 0.0
 
-    if layout == "portrait":
-        poster_vw = min(32.0 / max(ratio, 0.35), 54.0)
-        text_vw = _estimate_sections_vw(sections, portrait=True)
-        body_vw = max(poster_vw, text_vw)
-    elif layout == "landscape":
-        image_vw = min(100.0 / max(ratio, 0.5), 68.0)
-        text_vw = _estimate_sections_vw(sections, portrait=False)
-        body_vw = image_vw + (2.4 + text_vw if text_vw > 0 else 0.0)
-    else:
-        body_vw = _estimate_sections_vw(sections, portrait=False)
-
-    total_vw = 2.0 + body_vw + action_vw + 4.5
+    body = _measure_body(layout, ratio, sections, font_vw)
+    total_vw = 2 + body.height + action_vw + font_vw * 0.65
     if has_extra_image:
         total_vw = max(total_vw, 66.0)
 
-    height = int(round(total_vw * (cw / 100.0)))
-    return max(110, min(620, height))
+    return max(32, ceil(total_vw * cw / 100))
 
 
 def _lockscreen_preview(text: str, *, has_picture: bool) -> str:
@@ -270,28 +308,34 @@ def _lockscreen_preview(text: str, *, has_picture: bool) -> str:
     compact = " ".join(line.strip() for line in text.splitlines() if line.strip())
     if not compact:
         compact = "[海报图文消息]" if has_picture else "点击查看详情"
-    preview = clip_units(compact, 72)
+    preview = escape(clip_units(compact, 72), quote=False)
     return f"{preview}\n\u200b\n\u200b\n\u200b\n"
 
 
-def _build_css(layout: str, *, has_actions: bool, has_extra: bool) -> str:
-    """按当前消息实际元素生成极简 CSS（约 260~560 字节），杜绝 413 超长。"""
+def _build_css(
+    layout: str, body: _CardBody, font_vw: float, *, has_actions: bool, has_extra: bool, compact: bool,
+) -> str:
+    """完整与极简卡片共享字号、海报尺寸和深色模式，只携带当前版式用到的规则。"""
     rules = [
-        "*{box-sizing:border-box}",
         "body{margin:0;font-size:0;line-height:0;color:transparent}",
-        ".c{font:5.2vw/1.48 sans-serif;color:#222;word-break:break-word;padding:1vw 0}",
-        ".h{font-weight:600;margin:0 0 .6vw;color:#111}",
-        ".s{margin:0 0 2vw}.s:last-child{margin:0}.b{white-space:pre-line}",
+        f".c{{font:{font_vw:g}vw/{_LINE_HEIGHT} sans-serif;color:#222;overflow-wrap:anywhere;"
+        "-webkit-text-size-adjust:100%;padding:1vw 0}",
     ]
+    if not compact:
+        rules.append(".s{white-space:pre-line}.s+.s{margin-top:2vw}.h{font-weight:600}.h+.b{margin-top:.6vw}")
     if layout == "portrait":
+        if body.wrap:
+            rules.append(f".r{{display:flow-root}}.r>:first-child{{float:left;margin-right:{_POSTER_GAP_VW}vw}}")
+        else:
+            rules.append(f".r{{display:flex;align-items:center;gap:{_POSTER_GAP_VW}vw}}.t{{min-width:0;flex:1}}")
         rules.append(
-            ".r{display:flex;gap:3.2vw;align-items:flex-start}"
-            ".p{width:32vw;flex:none;height:auto;max-height:54vw;object-fit:cover;border-radius:2.5vw;display:block}"
-            ".t{flex:1;min-width:0;font-size:5vw}"
+            f".p{{width:{body.poster_width:.2f}vw;height:{body.poster_height:.2f}vw;"
+            "display:block;object-fit:contain;border-radius:2vw}"
         )
     elif layout == "landscape":
         rules.append(
-            ".p{width:100%;height:auto;max-height:66vw;object-fit:cover;border-radius:3vw;margin:0 0 2.4vw;display:block}"
+            f".p{{width:100%;height:{body.poster_height:.2f}vw;object-fit:cover;"
+            "border-radius:3vw;margin-bottom:2.4vw;display:block}"
         )
     if has_actions:
         rules.append(
@@ -304,7 +348,7 @@ def _build_css(layout: str, *, has_actions: bool, has_extra: bool) -> str:
             "#w,.va,#w:checked~.vm{display:none}#w:checked~.va{display:block}"
             ".a{width:100%;height:auto;max-height:calc(100vh - 14vw);object-fit:contain;border-radius:3vw;display:block;margin:0 auto 2vw}"
         )
-    dark = ".c{color:#eee}.h{color:#fff}" + (".k{background:#32285a;color:#d6ccff}" if has_actions else "")
+    dark = ".c{color:#eee}" + (".k{background:#32285a;color:#d6ccff}" if has_actions else "")
     rules.append(f"@media(prefers-color-scheme:dark){{{dark}}}")
     return "".join(rules)
 
@@ -330,20 +374,22 @@ def render_html(
     *,
     extra_image: tuple[str, str] | None = None,
     preview_text: str = "",
+    ratio: float = 2 / 3,
+    font_vw: float = _DEFAULT_FONT_VW,
+    compact: bool = False,
 ) -> str:
     """构建锁屏净化、vw 自适应且字节极简的 HTML 卡片。"""
-    sec_html = _render_sections(sections)
+    body = _measure_body(layout, ratio, sections, font_vw)
+    sec_html = escape(sections[0][1]) if compact else _render_sections(sections)
 
-    if layout == "portrait" and picture:
+    if picture and layout in ("portrait", "landscape"):
         img = f'<img class=p src="{escape(picture)}">'
         if extra_image:
             img = f'<label for=w>{img}</label>'
-        main_body = f'<div class=r>{img}<div class=t>{sec_html}</div></div>'
-    elif layout == "landscape" and picture:
-        img = f'<img class=p src="{escape(picture)}">'
-        if extra_image:
-            img = f'<label for=w>{img}</label>'
-        main_body = f"{img}{sec_html}"
+        if layout == "portrait":
+            main_body = f'<div class=r>{img}<div class=t>{sec_html}</div></div>'
+        else:
+            main_body = f"{img}{sec_html}"
     else:
         main_body = sec_html
 
@@ -365,28 +411,23 @@ def render_html(
     else:
         content = f"{main_body}{act_html}"
 
-    css = _build_css(layout, has_actions=bool(actions), has_extra=bool(extra_image))
+    css = _build_css(layout, body, font_vw, has_actions=bool(actions), has_extra=bool(extra_image), compact=compact)
     preview = _lockscreen_preview(preview_text, has_picture=bool(picture))
     return f"{preview}<style>{css}</style><div class=c>{content}</div>"
 
 
-def render_mini_image_html(layout: str, picture: str, text: str) -> str:
-    """当常规图文仍偶发 413 时，先降级到极简保图 HTML（<450 字节），保住海报显示。"""
-    short = escape(clip_units(" ".join(text.split()), 90))
-    preview = _lockscreen_preview(text, has_picture=True)
-    if layout == "portrait":
-        css = (
-            "body{margin:0;font-size:0;line-height:0;color:transparent}"
-            ".c{display:flex;gap:3vw;align-items:flex-start;font:5vw/1.45 sans-serif;color:#222}"
-            ".p{width:32vw;flex:none;max-height:54vw;object-fit:cover;border-radius:2.5vw}"
-        )
-        return f'{preview}<style>{css}</style><div class=c><img class=p src="{escape(picture)}"><div>{short}</div></div>'
-    css = (
-        "body{margin:0;font-size:0;line-height:0;color:transparent}"
-        ".c{font:5.2vw/1.48 sans-serif;color:#222}"
-        ".p{width:100%;max-height:66vw;object-fit:cover;border-radius:3vw;margin-bottom:2vw;display:block}"
+def _mini_text(text: str) -> str:
+    return clip_units(" ".join(text.split()), 90)
+
+
+def render_mini_image_html(
+    layout: str, picture: str, text: str, *, ratio: float = 2 / 3, font_vw: float = _DEFAULT_FONT_VW,
+) -> str:
+    """413 时使用短摘要和同一套海报排版重试。"""
+    return render_html(
+        layout, picture, [("", _mini_text(text))], [],
+        ratio=ratio, font_vw=font_vw, preview_text=text, compact=True,
     )
-    return f'{preview}<style>{css}</style><div class=c><img class=p src="{escape(picture)}"><div>{short}</div></div>'
 
 
 @dataclass
@@ -449,30 +490,27 @@ def _fit_sections_to_budget(
     buttons: list[tuple[str, str]],
     extra_image: tuple[str, str] | None,
     preview_text: str,
-) -> tuple[str, list[tuple[str, str]], tuple[str, str] | None]:
-    """确保最终 HTML 字节数落在 MeoW 安全预算内，超预算时先精简正文，尽量保住主副图。"""
-    html = render_html(
-        layout, picture, sections, buttons, extra_image=extra_image, preview_text=preview_text
-    )
-    if len(html.encode("utf-8")) <= _HTML_MSG_BUDGET:
-        return html, sections, extra_image
-
-    # 第一步：压缩过长正文段到 180 字符
+    *,
+    ratio: float,
+    font_vw: float,
+) -> tuple[str, list[tuple[str, str]], int, bool]:
+    """超预算时先缩短正文，再去掉副图，返回实际参与高度计算的内容。"""
     trimmed_sections = [
         (clip_units(h, 40) if h else "", clip_units(c, 160) if c else "")
         for h, c in sections[:4]
     ]
-    html = render_html(
-        layout, picture, trimmed_sections, buttons[:2], extra_image=extra_image, preview_text=preview_text
-    )
-    if len(html.encode("utf-8")) <= _HTML_MSG_BUDGET:
-        return html, trimmed_sections, extra_image
-
-    # 第二步：若仍超预算（通常因 URL 极长），舍弃副图切换保住主海报与正文
-    html = render_html(
-        layout, picture, trimmed_sections[:2], buttons[:1], extra_image=None, preview_text=preview_text
-    )
-    return html, trimmed_sections[:2], None
+    for used_sections, used_buttons, extra in (
+        (sections, buttons, extra_image),
+        (trimmed_sections, buttons[:2], extra_image),
+        (trimmed_sections[:2], buttons[:1], None),
+    ):
+        html = render_html(
+            layout, picture, used_sections, used_buttons,
+            extra_image=extra, preview_text=preview_text, ratio=ratio, font_vw=font_vw,
+        )
+        if len(html.encode("utf-16-le")) // 2 <= _HTML_MSG_BUDGET:
+            break
+    return html, used_sections, len(used_buttons), bool(extra)
 
 
 def build_notice(
@@ -483,6 +521,7 @@ def build_notice(
     layout_mode: str = "auto",
     image_priority: str = "poster",
     card_width: int = DEFAULT_CARD_WIDTH,
+    body_font_size: int = DEFAULT_BODY_FONT_SIZE,
     html_height: int = 0,
     icon_url: str = "",
 ) -> Notice | None:
@@ -581,6 +620,8 @@ def build_notice(
     final_layout = "text"
 
     if use_html:
+        card_width = max(180, min(500, int(card_width or DEFAULT_CARD_WIDTH)))
+        font_vw = round(100 * normalize_body_font_size(body_font_size) / card_width, 2)
         ratio = probe_image_ratio(picture, hint=picture_kind) if picture else 1.5
         if picture:
             if layout_mode == "portrait":
@@ -592,28 +633,30 @@ def build_notice(
         else:
             final_layout = "html"
 
-        html, used_sections, used_extra = _fit_sections_to_budget(
-            final_layout, picture, sections, buttons, extra_image, text
+        html, used_sections, button_count, has_extra = _fit_sections_to_budget(
+            final_layout, picture, sections, buttons, extra_image, text, ratio=ratio, font_vw=font_vw,
         )
         calc_height = estimate_html_height(
             final_layout,
             ratio,
             used_sections,
-            len(buttons),
-            has_extra_image=bool(used_extra),
+            button_count,
+            has_extra_image=has_extra,
             card_width=card_width,
             fixed_height=html_height,
+            font_vw=font_vw,
         )
         if picture:
-            mini_html = render_mini_image_html(final_layout, picture, text)
+            mini_html = render_mini_image_html(final_layout, picture, text, ratio=ratio, font_vw=font_vw)
             mini_height = estimate_html_height(
                 final_layout,
                 ratio,
-                [("", clip_units(text, 90))],
+                [("", _mini_text(text))],
                 0,
                 has_extra_image=False,
                 card_width=card_width,
                 fixed_height=html_height,
+                font_vw=font_vw,
             )
 
     target = link or (image if native else "") or picture

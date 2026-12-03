@@ -1,4 +1,4 @@
-"""MoviePilot V3 的 MeoW 通知插件（v2.3.1 智能双布局海报卡片 + V3 全功能联动）。"""
+"""将 MoviePilot V3 的通知推送到 MeoW。"""
 
 import asyncio
 from collections.abc import Mapping
@@ -19,12 +19,16 @@ from app.sdk.network import RequestUtils
 from app.sdk.plugin import _PluginBase
 
 from .notice import (
+    DEFAULT_BODY_FONT_SIZE,
     DEFAULT_CARD_WIDTH,
+    MAX_BODY_FONT_SIZE,
+    MIN_BODY_FONT_SIZE,
     MP_ICON,
     Notice,
     as_mapping,
     build_notice,
     clean,
+    normalize_body_font_size,
     web_url,
 )
 
@@ -84,7 +88,7 @@ class MeoWMsg(_PluginBase):
     plugin_name = "MeoW消息通知"
     plugin_desc = "适配 MoviePilot V3：实探海报比例智能双布局、锁屏净化、原位切图、详情历史与智能体联动。"
     plugin_icon = "MeoW_A.png"
-    plugin_version = "2.7.0"
+    plugin_version = "2.8.0"
     plugin_author = "XIGUA"
     author_url = "https://github.com/wangtao6616-gif"
     plugin_config_prefix = "meowmsg_"
@@ -101,6 +105,7 @@ class MeoWMsg(_PluginBase):
     _layout_mode = "auto"
     _image_priority = "poster"
     _card_width = DEFAULT_CARD_WIDTH
+    _body_font_size = DEFAULT_BODY_FONT_SIZE
     _html_height = 0
     _icon_url = MP_ICON
     _test_scheduled = False
@@ -133,6 +138,7 @@ class MeoWMsg(_PluginBase):
             self._card_width = max(180, min(500, int(config.get("card_width") or DEFAULT_CARD_WIDTH)))
         except (TypeError, ValueError):
             self._card_width = DEFAULT_CARD_WIDTH
+        self._body_font_size = normalize_body_font_size(config.get("body_font_size"))
 
         try:
             self._html_height = max(0, int(config.get("html_height") or 0))
@@ -165,14 +171,14 @@ class MeoWMsg(_PluginBase):
         self._test_scheduled = False
         self._deliver(
             {
-                "title": "MoviePilot V3 智能海报测试",
+                "title": "MoviePilot 图文排版测试",
                 "rich_content": {
                     "blocks": [
                         {
-                            "title": "智能双布局已启用",
+                            "title": "入库通知示例",
                             "text": (
-                                "锁屏只显示干净中文摘要与 MP 图标。\n"
-                                "进 App 自动按海报比例切换「左图右文 / 上图下文」，多图支持原位一键切换。"
+                                f"详情字号：{self._body_font_size} px\n"
+                                "类型：科幻电影\n状态：已整理到媒体库"
                             ),
                         }
                     ]
@@ -341,7 +347,7 @@ class MeoWMsg(_PluginBase):
                                             "model": "layout_mode",
                                             "label": "海报图文布局",
                                             "items": [
-                                                {"title": "智能双布局（竖图左文 / 横图上文）", "value": "auto"},
+                                                {"title": "智能双布局（竖图在左 / 横图在上）", "value": "auto"},
                                                 {"title": "统一左图右文（影院紧凑卡片）", "value": "portrait"},
                                                 {"title": "统一上图下文（宽幅海报卡片）", "value": "landscape"},
                                             ],
@@ -377,7 +383,30 @@ class MeoWMsg(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "body_font_size",
+                                            "label": "详情正文字号（px）",
+                                            "type": "number",
+                                            "min": MIN_BODY_FONT_SIZE,
+                                            "max": MAX_BODY_FONT_SIZE,
+                                            "step": 1,
+                                            "placeholder": str(DEFAULT_BODY_FONT_SIZE),
+                                            "hint": (
+                                                f"{MIN_BODY_FONT_SIZE}–{MAX_BODY_FONT_SIZE} px，默认 {DEFAULT_BODY_FONT_SIZE}。"
+                                                "应用于 MeoW 图文卡片。"
+                                            ),
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
                                 "content": [
                                     {
                                         "component": "VTextField",
@@ -394,7 +423,7 @@ class MeoWMsg(_PluginBase):
                             },
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
+                                "props": {"cols": 12, "md": 6},
                                 "content": [
                                     {
                                         "component": "VTextField",
@@ -403,7 +432,7 @@ class MeoWMsg(_PluginBase):
                                             "label": "HTML 固定高度（px）",
                                             "type": "number",
                                             "placeholder": "0",
-                                            "hint": "填 0 按实探图片比例与行数全自动计算",
+                                            "hint": "填 0 后，卡片高度会随字号、正文行数和海报比例调整",
                                             "persistent-hint": True,
                                         },
                                     }
@@ -411,7 +440,7 @@ class MeoWMsg(_PluginBase):
                             },
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
+                                "props": {"cols": 12, "md": 6},
                                 "content": [
                                     {
                                         "component": "VTextField",
@@ -440,9 +469,8 @@ class MeoWMsg(_PluginBase):
                                             "type": "info",
                                             "variant": "tonal",
                                             "text": (
-                                                "v2.7.0 智能双布局已就绪：发送前自动探测图片真实比例（仅读前 32KB），"
-                                                "竖版海报走左图右文、横版剧照走上图下文，点配图在卡片内原位切换不跳黑屏；"
-                                                "详情页清空记录需二次确认且不可恢复；同时完整支持 V3 仪表板、工作流与 AI 智能体工具 send_meow_notice。"
+                                                "调整字号后，可勾选「保存后发送图文测试」在 MeoW 中查看效果。"
+                                                "锁屏摘要和原生纯文本的字号由设备控制。"
                                             ),
                                         },
                                     }
@@ -463,6 +491,7 @@ class MeoWMsg(_PluginBase):
             "layout_mode": "auto",
             "image_priority": "poster",
             "card_width": DEFAULT_CARD_WIDTH,
+            "body_font_size": DEFAULT_BODY_FONT_SIZE,
             "html_height": 0,
             "icon_url": MP_ICON,
         }
@@ -892,6 +921,7 @@ class MeoWMsg(_PluginBase):
                 "render_mode": self._render_mode,
                 "layout_mode": self._layout_mode,
                 "card_width": self._card_width,
+                "body_font_size": self._body_font_size,
                 "stats": self._load_stats(),
                 "history": self._load_history(),
             },
@@ -1043,6 +1073,7 @@ class MeoWMsg(_PluginBase):
             layout_mode=layout_mode or self._layout_mode,
             image_priority=self._image_priority,
             card_width=self._card_width,
+            body_font_size=self._body_font_size,
             html_height=self._html_height,
             icon_url=self._icon_url,
         )

@@ -1,8 +1,11 @@
 """MeoW 消息通知插件测试。"""
 
 import json
+import re
 import time
 from typing import Any
+
+import pytest
 
 from app.plugins.meowmsg import MeoWMsg, endpoint, message_type
 from app.plugins.meowmsg.notice import (
@@ -27,7 +30,7 @@ def test_plugin_metadata() -> None:
     """插件元数据应与市场索引保持一致。"""
     plugin = _make_plugin()
     assert plugin.plugin_name == "MeoW消息通知"
-    assert plugin.plugin_version == "2.7.0"
+    assert plugin.plugin_version == "2.8.0"
     assert plugin.plugin_author == "XIGUA"
     assert plugin.author_url == "https://github.com/wangtao6616-gif"
     assert plugin.plugin_icon == "MeoW_A.png"
@@ -119,7 +122,24 @@ def test_get_form_defaults() -> None:
     assert defaults["msgtypes"] == []
     assert defaults["render_mode"] == "auto"
     assert defaults["card_width"] == 260
+    assert defaults["body_font_size"] == 11
+    field = next(
+        field["props"] for row in form[0]["content"] for col in row["content"] for field in col["content"]
+        if field.get("props", {}).get("model") == "body_font_size"
+    )
+    assert (field["type"], field["min"], field["max"], field["step"]) == ("number", 9, 20, 1)
     assert defaults["html_height"] == 0
+
+
+def test_font_size_normalizes_on_reload() -> None:
+    """旧配置、数字字符串、越界值与清空输入均可重新加载。"""
+    plugin = _make_plugin()
+    for config, expected in (
+        ({}, 11), ({"body_font_size": "16"}, 16), ({"body_font_size": 7}, 9),
+        ({"body_font_size": 30}, 20), ({"body_font_size": "invalid"}, 11), ({"body_font_size": ""}, 11),
+    ):
+        plugin.init_plugin(config)
+        assert plugin._body_font_size == expected
 
 
 def test_get_api_routes() -> None:
@@ -393,6 +413,81 @@ def test_build_notice_portrait_card(monkeypatch) -> None:
     assert notice is not None
     assert notice.layout == "portrait"
     assert notice.mode_label == "左图右文"
+
+
+@pytest.mark.parametrize(("layout", "ratio"), [("portrait", 2 / 3), ("landscape", 1.6)])
+def test_delivery_uses_saved_font_on_full_and_mini_retry(monkeypatch, layout, ratio) -> None:
+    """从推送入口检查表单字号、宽度校准、413 保图重试和固定高度。"""
+    plugin = _make_plugin()
+    plugin.init_plugin({"enabled": True, "nickname": "test", "body_font_size": "15",
+                        "card_width": 300, "html_height": 240})
+    monkeypatch.setattr("app.plugins.meowmsg.notice.probe_image_ratio", lambda *args, **kwargs: ratio)
+    monkeypatch.setattr(plugin, "_record_delivery", lambda *args, **kwargs: None)
+    tiers = []
+
+    def post(url, notice, *, tier):
+        assert notice.layout == layout
+        payload, params = notice.payload(tier=tier)
+        assert "font:5vw/" in payload["msg"]  # 300 px × 5% = 15 px
+        assert params == {"msgType": "html", "htmlHeight": 240}
+        tiers.append(tier)
+        return (413, False, "过长") if tier == "full" else (200, True, "OK")
+
+    monkeypatch.setattr(plugin, "_post", post)
+    assert plugin._deliver({"text": "整理完成", "poster": "https://example.com/poster.jpg"}, "入库")
+    assert tiers == ["full", "mini_html"]
+
+
+def test_portrait_aligns_short_copy_and_flows_long_copy(monkeypatch) -> None:
+    """由短到长的正文应保留海报比例，并能从窄栏恢复整行排版。"""
+    monkeypatch.setattr("app.plugins.meowmsg.notice.probe_image_ratio", lambda *args, **kwargs: 2 / 3)
+    data = {"poster": "https://example.com/p.jpg", "text": "类型：科幻电影"}
+    short = build_notice(data, "入库")
+    five_lines = build_notice({**data, "text": "类型：科幻\n用户：小明\n年份：2026\n语言：中文\n状态：已入库"}, "入库")
+    long_url = "https://www.themoviedb.org/movie/1003596"
+    details = f"类型：欧美电影\n用户：luyiming\n链接：{long_url}\n参演：" + "演员甲、演员乙、" * 8
+    regular = build_notice({**data, "text": details}, "入库")
+    large = build_notice({**data, "text": details}, "入库", body_font_size=20)
+    assert short and five_lines and regular and large
+
+    assert "align-items:center" in short.html
+    poster_height = re.search(r"\.p\{width:[\d.]+vw;height:([\d.]+)vw", five_lines.html)
+    assert float(poster_height[1]) * 260 / 100 == pytest.approx(5 * 11 * 1.45, abs=0.1)
+    assert "float:left" in regular.html and "overflow-wrap:anywhere" in regular.html
+    assert long_url in regular.html and details in regular.html
+    for notice in (short, regular, large):
+        width, height = re.search(r"\.p\{width:([\d.]+)vw;height:([\d.]+)vw", notice.html).groups()
+        assert float(width) / float(height) == pytest.approx(2 / 3, abs=0.001)
+    assert short.html_height < regular.html_height < large.html_height
+    assert regular.mini_height < large.mini_height
+    assert regular.html.split("<style>")[0] == large.html.split("<style>")[0]
+
+
+def test_font_for_text_without_poster() -> None:
+    """无图的强制 HTML 使用同一字号，原生通知仍发送纯文本。"""
+    data = {"title": "签到", "text": "签到结果\n" + "成功 " * 50}
+    small = build_notice(data, "签到", render_mode="html", body_font_size=9, card_width=200)
+    large = build_notice(data, "签到", render_mode="html", body_font_size=20, card_width=200)
+    native = build_notice(data, "签到", body_font_size=20)
+    assert small and large and native
+    assert "font:4.5vw/" in small.html and "font:10vw/" in large.html
+    assert small.html_height < large.html_height
+    payload, params = native.payload()
+    assert params == {} and payload["msg"] == data["text"].strip()
+
+
+def test_dual_image_with_chinese_copy_keeps_switch_and_escapes_preview(monkeypatch) -> None:
+    """中文字数按 MeoW 的 UTF-16 单元计，锁屏预览中的尖括号会作为文案显示。"""
+    monkeypatch.setattr("app.plugins.meowmsg.notice.probe_image_ratio", lambda *args, **kwargs: 2 / 3)
+    notice = build_notice({
+        "text": "<片名> " + "春夏秋冬" * 18,
+        "poster": "https://example.com/p.jpg",
+        "backdrop": "https://example.com/b.jpg",
+    }, "入库")
+    assert notice
+    assert "id=w" in notice.html and "https://example.com/b.jpg" in notice.html
+    assert notice.html.startswith("&lt;片名&gt;") and "<片名>" not in notice.html
+    assert len(notice.html.encode("utf-16-le")) // 2 <= 1450 < len(notice.html.encode("utf-8"))
 
 
 def test_parse_image_dimensions() -> None:
