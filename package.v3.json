@@ -4,7 +4,7 @@
     "description": "适配 MoviePilot V3：实探海报比例智能双布局、锁屏净化、原位切图、详情历史与智能体联动。",
     "labels": "消息通知",
     "version": "2.3.1",
-    "icon": "https://raw.githubusercontent.com/wangtao6616-gif/MoviePilot-Plugins-MeoW/main/icons/MeoW_A.png",
+    "icon": "https://raw.githubusercontent.com/wangtao6616-gif/MoviePilot-Plugins-XIGUA/main/icons/MeoW_A.png",
     "author": "XIGUA",
     "level": 1,
     "system_version": ">=3.0.0",
