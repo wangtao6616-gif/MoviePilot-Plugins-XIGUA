@@ -1,6 +1,7 @@
 """MeoW 消息通知插件测试。"""
 
 import json
+from typing import Any
 
 from app.plugins.meowmsg import MeoWMsg, endpoint, message_type
 from app.plugins.meowmsg.notice import (
@@ -25,7 +26,7 @@ def test_plugin_metadata() -> None:
     """插件元数据应与市场索引保持一致。"""
     plugin = _make_plugin()
     assert plugin.plugin_name == "MeoW消息通知"
-    assert plugin.plugin_version == "2.4.1"
+    assert plugin.plugin_version == "2.5.0"
     assert plugin.plugin_author == "XIGUA"
     assert plugin.author_url == "https://github.com/wangtao6616-gif"
     assert plugin.plugin_icon == "MeoW_A.png"
@@ -121,24 +122,107 @@ def test_get_form_defaults() -> None:
 
 
 def test_get_api_routes() -> None:
-    """插件 API 只暴露鉴权的历史查询、清理与发送接口。"""
+    """插件 API 只暴露鉴权的历史查询、清理、撤销与发送接口。"""
     plugin = _make_plugin()
     routes = plugin.get_api()
-    assert [route["path"] for route in routes] == ["/history", "/history/clear", "/send"]
+    assert [route["path"] for route in routes] == [
+        "/history",
+        "/history/clear",
+        "/history/restore",
+        "/send",
+    ]
     assert all(route["auth"] == "bear" for route in routes)
-    assert [route["methods"] for route in routes] == [["GET"], ["POST"], ["POST"]]
+    assert [route["methods"] for route in routes] == [["GET"], ["POST"], ["POST"], ["POST"]]
 
 
-def test_api_clear_history_keeps_stats() -> None:
-    """清空推送记录只写空列表，累计统计不被重置。"""
+def _record(title: str) -> dict[str, Any]:
+    """构造一条推送记录。"""
+    return {
+        "time": "2026-12-03 10:00:00",
+        "category": "插件",
+        "title": title,
+        "mode": "左图右文",
+        "ok": True,
+        "detail": "OK",
+    }
+
+
+def _stateful_plugin(history: list[dict[str, Any]] | None = None) -> MeoWMsg:
+    """构造带内存数据存储的插件实例，便于验证清理与撤销。"""
     plugin = _make_plugin()
-    saved: list[tuple[str, object]] = []
-    plugin.save_data = lambda key, value: saved.append((key, value)) or True  # type: ignore[method-assign]
+    store: dict[str, object] = {"history": list(history or [])}
+    plugin.get_data = lambda key: store.get(key)  # type: ignore[method-assign]
+    plugin.save_data = lambda key, value: store.__setitem__(key, value) is None  # type: ignore[method-assign]
+    plugin.del_data = lambda key: store.pop(key, None) is not None  # type: ignore[method-assign]
+    plugin.store = store  # type: ignore[attr-defined]
+    return plugin
+
+
+def test_api_clear_history_creates_undo_backup() -> None:
+    """清空记录时保留一次可撤销备份，历史被清空。"""
+    plugin = _stateful_plugin([_record("a"), _record("b")])
 
     response = plugin.api_clear_history()
 
     assert response.success is True
-    assert saved == [("history", [])]
+    assert "2" in response.message
+    assert plugin.store["history"] == []
+    backup = plugin.store["history_backup"]
+    assert isinstance(backup, dict)
+    assert [item["title"] for item in backup["items"]] == ["a", "b"]
+    assert backup["time"]
+
+
+def test_api_clear_history_without_records_is_noop() -> None:
+    """没有记录时不写入，也不覆盖已有备份。"""
+    plugin = _stateful_plugin([])
+    plugin.store["history_backup"] = {"time": "t", "items": [_record("old")]}
+
+    response = plugin.api_clear_history()
+
+    assert response.success is True
+    assert "无需清理" in response.message
+    assert plugin.store["history"] == []
+    assert plugin.store["history_backup"]["items"][0]["title"] == "old"  # type: ignore[index]
+
+
+def test_api_restore_history_merges_backup() -> None:
+    """撤销清空把备份合并回历史，并清除备份。"""
+    plugin = _stateful_plugin([_record("new")])
+    plugin.store["history_backup"] = {"time": "2026-12-03 09:00:00", "items": [_record("old")]}
+
+    response = plugin.api_restore_history()
+
+    assert response.success is True
+    assert [item["title"] for item in plugin.store["history"]] == ["new", "old"]  # type: ignore[union-attr]
+    assert "history_backup" not in plugin.store
+
+
+def test_api_restore_history_without_backup_fails() -> None:
+    """没有备份时撤销返回失败。"""
+    plugin = _stateful_plugin([])
+
+    response = plugin.api_restore_history()
+
+    assert response.success is False
+    assert "没有可恢复" in response.message
+
+
+def test_get_page_offers_undo_after_clear() -> None:
+    """清空后历史为空，但详情页仍提供撤销入口。"""
+    plugin = _make_plugin()
+    data = {
+        "stats": {"success": 3, "failed": 0, "last_time": "2026-12-03 10:00:00"},
+        "history": [],
+        "history_backup": {"time": "2026-12-03 10:00:00", "items": [_record("a")]},
+    }
+    plugin.get_data = lambda key: data.get(key)  # type: ignore[method-assign]
+
+    text = json.dumps(plugin.get_page(), ensure_ascii=False)
+
+    assert "撤销清空" in text
+    assert '"/plugin/MeoWMsg/history/restore"' in text
+    assert "清空记录" not in text
 
 
 def test_get_page_includes_clear_action() -> None:

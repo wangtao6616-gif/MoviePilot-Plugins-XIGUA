@@ -31,6 +31,7 @@ from .notice import (
 
 DEFAULT_SERVER = "https://api.chuckfang.com"
 HISTORY_LIMIT = 30
+HISTORY_BACKUP_KEY = "history_backup"
 
 
 def endpoint(server: str, nickname: str) -> str:
@@ -81,7 +82,7 @@ class MeoWMsg(_PluginBase):
     plugin_name = "MeoW消息通知"
     plugin_desc = "适配 MoviePilot V3：实探海报比例智能双布局、锁屏净化、原位切图、详情历史与智能体联动。"
     plugin_icon = "MeoW_A.png"
-    plugin_version = "2.4.1"
+    plugin_version = "2.5.0"
     plugin_author = "XIGUA"
     author_url = "https://github.com/wangtao6616-gif"
     plugin_config_prefix = "meowmsg_"
@@ -437,9 +438,9 @@ class MeoWMsg(_PluginBase):
                                             "type": "info",
                                             "variant": "tonal",
                                             "text": (
-                                                "v2.4.1 智能双布局已就绪：发送前自动探测图片真实比例（仅读前 32KB），"
+                                                "v2.5.0 智能双布局已就绪：发送前自动探测图片真实比例（仅读前 32KB），"
                                                 "竖版海报走左图右文、横版剧照走上图下文，点配图在卡片内原位切换不跳黑屏；"
-                                                "详情页可一键清空最近推送记录；同时完整支持 V3 仪表板、工作流与 AI 智能体工具 send_meow_notice。"
+                                                "详情页可一键清空推送记录并撤销；同时完整支持 V3 仪表板、工作流与 AI 智能体工具 send_meow_notice。"
                                             ),
                                         },
                                     }
@@ -480,6 +481,16 @@ class MeoWMsg(_PluginBase):
     def _load_history(self) -> list[dict[str, Any]]:
         history = self.get_data("history")
         return history if isinstance(history, list) else []
+
+    def _load_backup(self) -> Optional[dict[str, Any]]:
+        """读取最近一次清空留下的备份，用于详情页撤销。"""
+        backup = self.get_data(HISTORY_BACKUP_KEY)
+        if not isinstance(backup, dict):
+            return None
+        items = backup.get("items")
+        if not isinstance(items, list) or not items:
+            return None
+        return {"time": str(backup.get("time") or "-"), "items": items}
 
     def _record_delivery(self, notice: Notice, ok: bool, detail: str, *, compact: bool = False) -> None:
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -551,6 +562,66 @@ class MeoWMsg(_PluginBase):
             for label, value, color in summary_cards
         ]
 
+        backup = self._load_backup()
+        buttons: list[dict[str, Any]] = []
+        if backup:
+            buttons.append(
+                {
+                    "component": "VBtn",
+                    "props": {
+                        "size": "small",
+                        "color": "primary",
+                        "variant": "tonal",
+                        "prepend-icon": "mdi-undo",
+                    },
+                    "text": "撤销清空",
+                    "events": {
+                        "click": {
+                            "api": "/plugin/MeoWMsg/history/restore",
+                            "method": "POST",
+                            "params": {},
+                        }
+                    },
+                }
+            )
+        if history:
+            buttons.append(
+                {
+                    "component": "VBtn",
+                    "props": {
+                        "size": "small",
+                        "color": "error",
+                        "variant": "tonal",
+                        "prepend-icon": "mdi-delete-sweep",
+                    },
+                    "text": "清空记录",
+                    # 详情页由 PageRender 渲染，只执行节点 events 映射，不执行 props.onclick 字符串
+                    "events": {
+                        "click": {
+                            "api": "/plugin/MeoWMsg/history/clear",
+                            "method": "POST",
+                            "params": {},
+                        }
+                    },
+                }
+            )
+
+        caption = f"共 {len(history)} 条，最多保留 {HISTORY_LIMIT} 条"
+        if backup:
+            caption = f"{caption} · 上次清空于 {backup['time']}，{len(backup['items'])} 条可撤销"
+        toolbar = {
+            "component": "div",
+            "props": {"class": "d-flex align-center justify-space-between flex-wrap gap-2 mb-2"},
+            "content": [
+                {
+                    "component": "span",
+                    "props": {"class": "text-caption text-medium-emphasis"},
+                    "text": caption,
+                },
+                {"component": "div", "props": {"class": "d-flex ga-2"}, "content": buttons},
+            ],
+        }
+
         if history:
             rows = []
             for item in history:
@@ -594,35 +665,7 @@ class MeoWMsg(_PluginBase):
                     }
                 )
             history_body = [
-                {
-                    "component": "div",
-                    "props": {"class": "d-flex align-center justify-space-between mb-2"},
-                    "content": [
-                        {
-                            "component": "span",
-                            "props": {"class": "text-caption text-medium-emphasis"},
-                            "text": f"共 {len(history)} 条，最多保留 {HISTORY_LIMIT} 条",
-                        },
-                        {
-                            "component": "VBtn",
-                            "props": {
-                                "size": "small",
-                                "color": "error",
-                                "variant": "tonal",
-                                "prepend-icon": "mdi-delete-sweep",
-                            },
-                            "text": "清空记录",
-                            # 详情页由 PageRender 渲染，只执行节点 events 映射，不执行 props.onclick 字符串
-                            "events": {
-                                "click": {
-                                    "api": "/plugin/MeoWMsg/history/clear",
-                                    "method": "POST",
-                                    "params": {},
-                                }
-                            },
-                        },
-                    ],
-                },
+                toolbar,
                 {
                     "component": "VTable",
                     "props": {"hover": True, "density": "comfortable"},
@@ -647,16 +690,20 @@ class MeoWMsg(_PluginBase):
                 }
             ]
         else:
-            history_body = [
+            history_body = [toolbar] if backup else []
+            history_body.append(
                 {
                     "component": "VAlert",
                     "props": {
                         "type": "info",
                         "variant": "tonal",
-                        "text": "暂无推送记录。可在设置中打开「保存后发送图文测试」验证连通性。",
+                        "text": (
+                            "暂无推送记录。可点「撤销清空」恢复上次清理的内容，"
+                            "或在设置中打开「保存后发送图文测试」验证连通性。"
+                        ),
                     },
                 }
-            ]
+            )
 
         return [
             {"component": "VRow", "content": card_cols},
@@ -771,7 +818,15 @@ class MeoWMsg(_PluginBase):
                 "methods": ["POST"],
                 "auth": "bear",
                 "summary": "清空最近推送记录",
-                "description": "清空详情页的推送历史，累计成功/失败统计保留",
+                "description": "清空详情页的推送历史，累计成功/失败统计保留，并留下一次可撤销的备份",
+            },
+            {
+                "path": "/history/restore",
+                "endpoint": self.api_restore_history,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "撤销最近一次清空",
+                "description": "把最近一次清空备份的推送记录合并回推送历史",
             },
             {
                 "path": "/send",
@@ -797,10 +852,26 @@ class MeoWMsg(_PluginBase):
         )
 
     def api_clear_history(self) -> Response:
-        """清空最近推送记录，累计成功/失败统计保留。"""
+        """清空最近推送记录：保留累计统计，并留下一次可撤销的备份。"""
+        history = self._load_history()
+        if not history:
+            return Response(success=True, message="暂无推送记录，无需清理")
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self.save_data(HISTORY_BACKUP_KEY, {"time": now, "items": history[:HISTORY_LIMIT]})
         self.save_data("history", [])
-        logger.info("MeoW 最近推送记录已清空")
-        return Response(success=True, message="已清空最近推送记录")
+        logger.info(f"MeoW 最近推送记录已清空，{len(history)} 条可在详情页撤销")
+        return Response(success=True, message=f"已清空 {len(history)} 条推送记录，可在详情页撤销")
+
+    def api_restore_history(self) -> Response:
+        """撤销最近一次清空，把备份记录合并回推送历史。"""
+        backup = self._load_backup()
+        if not backup:
+            return Response(success=False, message="没有可恢复的推送记录")
+        merged = (self._load_history() + backup["items"])[:HISTORY_LIMIT]
+        self.save_data("history", merged)
+        self.del_data(HISTORY_BACKUP_KEY)
+        logger.info(f"MeoW 已恢复 {len(backup['items'])} 条推送记录")
+        return Response(success=True, message=f"已恢复 {len(backup['items'])} 条推送记录")
 
     def api_send(self, body: MeoWSendRequest) -> Response:
         if not self.get_state():
