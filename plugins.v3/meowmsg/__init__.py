@@ -81,7 +81,7 @@ class MeoWMsg(_PluginBase):
     plugin_name = "MeoW消息通知"
     plugin_desc = "适配 MoviePilot V3：实探海报比例智能双布局、锁屏净化、原位切图、详情历史与智能体联动。"
     plugin_icon = "MeoW_A.png"
-    plugin_version = "2.4.0"
+    plugin_version = "2.4.1"
     plugin_author = "XIGUA"
     author_url = "https://github.com/wangtao6616-gif"
     plugin_config_prefix = "meowmsg_"
@@ -437,7 +437,7 @@ class MeoWMsg(_PluginBase):
                                             "type": "info",
                                             "variant": "tonal",
                                             "text": (
-                                                "v2.4.0 智能双布局已就绪：发送前自动探测图片真实比例（仅读前 32KB），"
+                                                "v2.4.1 智能双布局已就绪：发送前自动探测图片真实比例（仅读前 32KB），"
                                                 "竖版海报走左图右文、横版剧照走上图下文，点配图在卡片内原位切换不跳黑屏；"
                                                 "详情页可一键清空最近推送记录；同时完整支持 V3 仪表板、工作流与 AI 智能体工具 send_meow_notice。"
                                             ),
@@ -610,20 +610,16 @@ class MeoWMsg(_PluginBase):
                                 "color": "error",
                                 "variant": "tonal",
                                 "prepend-icon": "mdi-delete-sweep",
-                                "onclick": (
-                                    "function(e) {"
-                                    " if (!confirm('确定清空最近推送记录吗？累计成功/失败统计会保留。')) return;"
-                                    " window.MoviePilotAPI.post('plugin/MeoWMsg/history/clear', {})"
-                                    ".then(function(r) {"
-                                    " if (r && r.success === false) { alert(r.message || '清理失败'); return; }"
-                                    " alert('已清空最近推送记录');"
-                                    " location.reload();"
-                                    " })"
-                                    ".catch(function(err) { console.error(err); alert('清理失败，请查看插件日志'); })"
-                                    " }"
-                                ),
                             },
                             "text": "清空记录",
+                            # 详情页由 PageRender 渲染，只执行节点 events 映射，不执行 props.onclick 字符串
+                            "events": {
+                                "click": {
+                                    "api": "/plugin/MeoWMsg/history/clear",
+                                    "method": "POST",
+                                    "params": {},
+                                }
+                            },
                         },
                     ],
                 },

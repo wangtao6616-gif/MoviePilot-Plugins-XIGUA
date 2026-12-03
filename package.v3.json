@@ -3,12 +3,13 @@
     "name": "MeoW消息通知",
     "description": "适配 MoviePilot V3：实探海报比例智能双布局、锁屏净化、原位切图、详情历史与智能体联动。",
     "labels": "消息通知",
-    "version": "2.4.0",
+    "version": "2.4.1",
     "icon": "https://raw.githubusercontent.com/wangtao6616-gif/MoviePilot-Plugins-XIGUA/main/icons/MeoW_A.png",
     "author": "XIGUA",
     "level": 1,
     "system_version": ">=3.0.0",
     "history": {
+      "v2.4.1": "修复详情页「清空记录」按钮点击无反应：详情页渲染器只执行节点 events 映射，改为声明式调用清理接口，成功后自动刷新页面。",
       "v2.4.0": "新增推送记录清理：详情页可一键清空最近推送记录（累计成功/失败统计保留），并新增 POST /history/clear 接口。",
       "v2.3.1": "智能双布局图文卡片：发送前探测图片真实比例，竖版海报走左图右文、横版剧照走上图下文；锁屏摘要净化、卡片内原位切图、动态高度校准，超长通知依次降级为极简保图卡片与纯文本摘要。",
       "v2.0.0": "MeoW 消息通知 V3 专用实现：适配 V3 通知事件、详情页、仪表板与移动端小组件、工作流动作、AI 智能体工具与插件 API。"
