@@ -24,7 +24,6 @@ MoviePilot V3 通知插件：把宿主的通知、媒体海报与工作流消息
 | 多图优先展示 | 海报优先 | 可选：海报优先、剧照/原图优先；主副图可在卡片内一键互换 |
 | 卡片宽度校准（vp） | `260` | 常规手机默认值，折叠屏或大屏可微调 |
 | HTML 固定高度（px） | `0` | 填 `0` 时按图片比例与文本行数自动计算 |
-| 清空记录撤销窗口（分钟） | `10` | 清空推送记录后可在该时间内撤销；填 `0` 表示清空即彻底删除 |
 | 通知图标 URL（可选） | MoviePilot 图标 | 留空使用 MoviePilot 官方 PNG 图标 |
 
 ## 核心特性
@@ -34,15 +33,16 @@ MoviePilot V3 通知插件：把宿主的通知、媒体海报与工作流消息
 - **原位切图**：通知同时携带海报与剧照时，点击配图即可在卡片内原位切换，不跳转外部页面。
 - **防超长降级**：单条图文消息严格控制在 MeoW 长度限制内；超长时依次降级为极简保图卡片、纯文本摘要，尽量保证海报不丢失。
 - **V3 联动**：配置页、带版式标注的推送历史详情页、仪表板与移动端小组件、工作流动作、AI 智能体工具与插件 API 均已接入。
-- **推送记录清理（限时撤销）**：详情页记录表上方可一键清空最近推送记录；默认 10 分钟内可点「撤销清空」恢复，窗口过期备份自动丢弃。撤销窗口可在配置中调整，填 `0` 表示清空即彻底删除。累计成功/失败统计始终保留，也可调用 `POST /history/clear`、`POST /history/restore` 接口操作。
+- **推送记录清理（二次确认）**：详情页点「清空记录」只登记请求，需在 60 秒内点「确认删除」才会永久清空，删除后不可恢复；累计成功/失败统计保留，也可调用 `POST /history/clear`、`POST /history/clear/confirm`、`POST /history/clear/cancel` 接口操作。
 
 ## 插件 API
 
 | 方法 | 路径 | 权限 | 用途 |
 | --- | --- | --- | --- |
 | GET | `/api/v1/plugin/MeoWMsg/history` | bear | 查询运行状态、推送统计与最近 30 条推送记录 |
-| POST | `/api/v1/plugin/MeoWMsg/history/clear` | bear | 清空最近推送记录，撤销窗口内保留一次备份，累计统计保留 |
-| POST | `/api/v1/plugin/MeoWMsg/history/restore` | bear | 撤销最近一次清空，超过撤销窗口后返回失败 |
+| POST | `/api/v1/plugin/MeoWMsg/history/clear` | bear | 登记清空请求，等待二次确认 |
+| POST | `/api/v1/plugin/MeoWMsg/history/clear/confirm` | bear | 确认清空：永久删除推送记录，不可恢复 |
+| POST | `/api/v1/plugin/MeoWMsg/history/clear/cancel` | bear | 取消尚未确认的清空请求 |
 | POST | `/api/v1/plugin/MeoWMsg/send` | bear | 使用当前配置发送一条图文或纯文本通知 |
 
 ## 相关链接

@@ -31,9 +31,9 @@ from .notice import (
 
 DEFAULT_SERVER = "https://api.chuckfang.com"
 HISTORY_LIMIT = 30
-HISTORY_BACKUP_KEY = "history_backup"
-# 清空后的撤销窗口（分钟），超过后备份自动丢弃；配置为 0 表示清空即彻底删除
-HISTORY_UNDO_MINUTES = 10
+# 清空确认有效期（秒）：第一步点「清空记录」后需在该时间内再次确认，确认即永久删除
+HISTORY_CONFIRM_TTL_SECONDS = 60
+HISTORY_CONFIRM_KEY = "history_confirm"
 
 
 def endpoint(server: str, nickname: str) -> str:
@@ -84,7 +84,7 @@ class MeoWMsg(_PluginBase):
     plugin_name = "MeoW消息通知"
     plugin_desc = "适配 MoviePilot V3：实探海报比例智能双布局、锁屏净化、原位切图、详情历史与智能体联动。"
     plugin_icon = "MeoW_A.png"
-    plugin_version = "2.6.0"
+    plugin_version = "2.7.0"
     plugin_author = "XIGUA"
     author_url = "https://github.com/wangtao6616-gif"
     plugin_config_prefix = "meowmsg_"
@@ -102,7 +102,6 @@ class MeoWMsg(_PluginBase):
     _image_priority = "poster"
     _card_width = DEFAULT_CARD_WIDTH
     _html_height = 0
-    _undo_minutes = HISTORY_UNDO_MINUTES
     _icon_url = MP_ICON
     _test_scheduled = False
 
@@ -139,11 +138,6 @@ class MeoWMsg(_PluginBase):
             self._html_height = max(0, int(config.get("html_height") or 0))
         except (TypeError, ValueError):
             self._html_height = 0
-
-        try:
-            self._undo_minutes = max(0, min(1440, int(config.get("undo_minutes", HISTORY_UNDO_MINUTES))))
-        except (TypeError, ValueError):
-            self._undo_minutes = HISTORY_UNDO_MINUTES
 
         self._icon_url = web_url(config.get("icon_url")) or MP_ICON
 
@@ -431,23 +425,6 @@ class MeoWMsg(_PluginBase):
                                     }
                                 ],
                             },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "undo_minutes",
-                                            "label": "清空记录撤销窗口（分钟）",
-                                            "type": "number",
-                                            "placeholder": str(HISTORY_UNDO_MINUTES),
-                                            "hint": "清空后可在该时间内撤销；填 0 表示清空即彻底删除",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
                         ],
                     },
                     {
@@ -463,9 +440,9 @@ class MeoWMsg(_PluginBase):
                                             "type": "info",
                                             "variant": "tonal",
                                             "text": (
-                                                "v2.6.0 智能双布局已就绪：发送前自动探测图片真实比例（仅读前 32KB），"
+                                                "v2.7.0 智能双布局已就绪：发送前自动探测图片真实比例（仅读前 32KB），"
                                                 "竖版海报走左图右文、横版剧照走上图下文，点配图在卡片内原位切换不跳黑屏；"
-                                                "详情页清空记录后可限时撤销；同时完整支持 V3 仪表板、工作流与 AI 智能体工具 send_meow_notice。"
+                                                "详情页清空记录需二次确认且不可恢复；同时完整支持 V3 仪表板、工作流与 AI 智能体工具 send_meow_notice。"
                                             ),
                                         },
                                     }
@@ -487,7 +464,6 @@ class MeoWMsg(_PluginBase):
             "image_priority": "poster",
             "card_width": DEFAULT_CARD_WIDTH,
             "html_height": 0,
-            "undo_minutes": HISTORY_UNDO_MINUTES,
             "icon_url": MP_ICON,
         }
 
@@ -508,28 +484,23 @@ class MeoWMsg(_PluginBase):
         history = self.get_data("history")
         return history if isinstance(history, list) else []
 
-    def _load_backup(self) -> Optional[dict[str, Any]]:
-        """读取撤销窗口内的清空备份；过期的备份会被立即清理。"""
-        backup = self.get_data(HISTORY_BACKUP_KEY)
-        if not isinstance(backup, dict):
-            return None
-        items = backup.get("items")
-        if not isinstance(items, list) or not items:
-            self.del_data(HISTORY_BACKUP_KEY)
+    def _load_confirm(self) -> Optional[dict[str, Any]]:
+        """读取等待二次确认的清空请求；过期的请求会被立即清理。"""
+        pending = self.get_data(HISTORY_CONFIRM_KEY)
+        if not isinstance(pending, dict):
             return None
         try:
-            created = float(backup.get("ts") or 0)
+            created = float(pending.get("ts") or 0)
         except (TypeError, ValueError):
             created = 0
-        expired = (
-            self._undo_minutes <= 0
-            or not created
-            or datetime.now().timestamp() - created > self._undo_minutes * 60
-        )
-        if expired:
-            self.del_data(HISTORY_BACKUP_KEY)
+        if not created or datetime.now().timestamp() - created > HISTORY_CONFIRM_TTL_SECONDS:
+            self.del_data(HISTORY_CONFIRM_KEY)
             return None
-        return {"time": str(backup.get("time") or "-"), "items": items}
+        try:
+            count = int(pending.get("count") or 0)
+        except (TypeError, ValueError):
+            count = 0
+        return {"count": count}
 
     def _record_delivery(self, notice: Notice, ok: bool, detail: str, *, compact: bool = False) -> None:
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -601,68 +572,96 @@ class MeoWMsg(_PluginBase):
             for label, value, color in summary_cards
         ]
 
-        backup = self._load_backup()
-        buttons: list[dict[str, Any]] = []
-        if backup:
-            buttons.append(
-                {
-                    "component": "VBtn",
-                    "props": {
-                        "size": "small",
-                        "color": "primary",
-                        "variant": "tonal",
-                        "prepend-icon": "mdi-undo",
+        pending = self._load_confirm()
+        if pending:
+            # 二次确认：只有第一步登记过请求，才会出现永久删除入口
+            toolbar = {
+                "component": "div",
+                "props": {"class": "d-flex align-center justify-space-between flex-wrap gap-2 mb-2"},
+                "content": [
+                    {
+                        "component": "span",
+                        "props": {"class": "text-caption text-error font-weight-medium"},
+                        "text": (
+                            f"确认永久删除 {pending['count']} 条推送记录？删除后无法恢复，"
+                            f"请在 {HISTORY_CONFIRM_TTL_SECONDS} 秒内确认。"
+                        ),
                     },
-                    "text": "撤销清空",
-                    "events": {
-                        "click": {
-                            "api": "/plugin/MeoWMsg/history/restore",
-                            "method": "POST",
-                            "params": {},
-                        }
+                    {
+                        "component": "div",
+                        "props": {"class": "d-flex ga-2"},
+                        "content": [
+                            {
+                                "component": "VBtn",
+                                "props": {
+                                    "size": "small",
+                                    "color": "error",
+                                    "variant": "flat",
+                                    "prepend-icon": "mdi-delete-forever",
+                                },
+                                "text": "确认删除",
+                                "events": {
+                                    "click": {
+                                        "api": "/plugin/MeoWMsg/history/clear/confirm",
+                                        "method": "POST",
+                                        "params": {},
+                                    }
+                                },
+                            },
+                            {
+                                "component": "VBtn",
+                                "props": {
+                                    "size": "small",
+                                    "variant": "text",
+                                },
+                                "text": "取消",
+                                "events": {
+                                    "click": {
+                                        "api": "/plugin/MeoWMsg/history/clear/cancel",
+                                        "method": "POST",
+                                        "params": {},
+                                    }
+                                },
+                            },
+                        ],
                     },
-                }
-            )
-        if history:
-            buttons.append(
-                {
-                    "component": "VBtn",
-                    "props": {
-                        "size": "small",
-                        "color": "error",
-                        "variant": "tonal",
-                        "prepend-icon": "mdi-delete-sweep",
+                ],
+            }
+        else:
+            buttons: list[dict[str, Any]] = []
+            if history:
+                buttons.append(
+                    {
+                        "component": "VBtn",
+                        "props": {
+                            "size": "small",
+                            "color": "error",
+                            "variant": "tonal",
+                            "prepend-icon": "mdi-delete-sweep",
+                        },
+                        "text": "清空记录",
+                        # 详情页由 PageRender 渲染，只执行节点 events 映射，不执行 props.onclick 字符串
+                        "events": {
+                            "click": {
+                                "api": "/plugin/MeoWMsg/history/clear",
+                                "method": "POST",
+                                "params": {},
+                            }
+                        },
+                    }
+                )
+            toolbar = {
+                "component": "div",
+                "props": {"class": "d-flex align-center justify-space-between flex-wrap gap-2 mb-2"},
+                "content": [
+                    {
+                        "component": "span",
+                        "props": {"class": "text-caption text-medium-emphasis"},
+                        "text": f"共 {len(history)} 条，最多保留 {HISTORY_LIMIT} 条",
                     },
-                    "text": "清空记录",
-                    # 详情页由 PageRender 渲染，只执行节点 events 映射，不执行 props.onclick 字符串
-                    "events": {
-                        "click": {
-                            "api": "/plugin/MeoWMsg/history/clear",
-                            "method": "POST",
-                            "params": {},
-                        }
-                    },
-                }
-            )
-
-        caption = f"共 {len(history)} 条，最多保留 {HISTORY_LIMIT} 条"
-        if backup:
-            caption = (
-                f"{caption} · 上次清空于 {backup['time']}，"
-                f"{len(backup['items'])} 条可撤销（{self._undo_minutes} 分钟内）"
-            )
-        toolbar = {
-            "component": "div",
-            "props": {"class": "d-flex align-center justify-space-between flex-wrap gap-2 mb-2"},
-            "content": [
-                {
-                    "component": "span",
-                    "props": {"class": "text-caption text-medium-emphasis"},
-                    "text": caption,
-                },
-                {"component": "div", "props": {"class": "d-flex ga-2"}, "content": buttons},
-            ],
-        }
+                    {"component": "div", "props": {"class": "d-flex ga-2"}, "content": buttons},
+                ],
+            }
 
         if history:
             rows = []
@@ -732,20 +731,14 @@ class MeoWMsg(_PluginBase):
                 }
             ]
         else:
-            history_body = [toolbar] if backup else []
-            empty_text = (
-                "暂无推送记录。可点「撤销清空」恢复上次清理的内容，"
-                "或在设置中打开「保存后发送图文测试」验证连通性。"
-                if backup
-                else "暂无推送记录。可在设置中打开「保存后发送图文测试」验证连通性。"
-            )
+            history_body = [toolbar]
             history_body.append(
                 {
                     "component": "VAlert",
                     "props": {
                         "type": "info",
                         "variant": "tonal",
-                        "text": empty_text,
+                        "text": "暂无推送记录。可在设置中打开「保存后发送图文测试」验证连通性。",
                     },
                 }
             )
@@ -862,16 +855,24 @@ class MeoWMsg(_PluginBase):
                 "endpoint": self.api_clear_history,
                 "methods": ["POST"],
                 "auth": "bear",
-                "summary": "清空最近推送记录",
-                "description": "清空详情页的推送历史，累计成功/失败统计保留，并留下一次可撤销的备份",
+                "summary": "登记清空推送记录请求",
+                "description": "第一步：记录待清空的推送条数，等待用户在详情页二次确认",
             },
             {
-                "path": "/history/restore",
-                "endpoint": self.api_restore_history,
+                "path": "/history/clear/confirm",
+                "endpoint": self.api_confirm_clear_history,
                 "methods": ["POST"],
                 "auth": "bear",
-                "summary": "撤销最近一次清空",
-                "description": "把最近一次清空备份的推送记录合并回推送历史",
+                "summary": "确认清空推送记录",
+                "description": "第二步：确认后永久删除推送记录，不做备份、无法恢复",
+            },
+            {
+                "path": "/history/clear/cancel",
+                "endpoint": self.api_cancel_clear_history,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "取消清空推送记录",
+                "description": "取消尚未确认的清空请求，推送记录保持不变",
             },
             {
                 "path": "/send",
@@ -897,42 +898,38 @@ class MeoWMsg(_PluginBase):
         )
 
     def api_clear_history(self) -> Response:
-        """清空最近推送记录：累计统计保留；撤销窗口内保留一次备份。"""
+        """第一步：登记待确认的清空请求，等待用户二次确认。"""
         history = self._load_history()
         if not history:
+            self.del_data(HISTORY_CONFIRM_KEY)
             return Response(success=True, message="暂无推送记录，无需清理")
-        now = datetime.now()
-        self.del_data(HISTORY_BACKUP_KEY)
-        if self._undo_minutes > 0:
-            self.save_data(
-                HISTORY_BACKUP_KEY,
-                {
-                    "time": now.strftime("%Y-%m-%d %H:%M:%S"),
-                    "ts": now.timestamp(),
-                    "items": history[:HISTORY_LIMIT],
-                },
-            )
-        self.save_data("history", [])
-        logger.info(f"MeoW 最近推送记录已清空，{len(history)} 条")
-        if self._undo_minutes > 0:
-            message = f"已清空 {len(history)} 条推送记录，{self._undo_minutes} 分钟内可撤销"
-        else:
-            message = f"已清空 {len(history)} 条推送记录"
-        return Response(success=True, message=message)
+        self.save_data(
+            HISTORY_CONFIRM_KEY,
+            {"ts": datetime.now().timestamp(), "count": len(history)},
+        )
+        logger.info(f"MeoW 已登记清空请求，等待二次确认：{len(history)} 条")
+        return Response(
+            success=True,
+            message=f"请在 {HISTORY_CONFIRM_TTL_SECONDS} 秒内确认清空 {len(history)} 条记录",
+        )
 
-    def api_restore_history(self) -> Response:
-        """撤销最近一次清空；超过撤销窗口或没有备份时返回失败。"""
-        backup = self._load_backup()
-        if not backup:
-            return Response(
-                success=False,
-                message=f"没有可恢复的推送记录（撤销窗口 {self._undo_minutes} 分钟）",
-            )
-        merged = (self._load_history() + backup["items"])[:HISTORY_LIMIT]
-        self.save_data("history", merged)
-        self.del_data(HISTORY_BACKUP_KEY)
-        logger.info(f"MeoW 已恢复 {len(backup['items'])} 条推送记录")
-        return Response(success=True, message=f"已恢复 {len(backup['items'])} 条推送记录")
+    def api_confirm_clear_history(self) -> Response:
+        """第二步：确认后永久删除推送记录，不做任何备份。"""
+        pending = self._load_confirm()
+        if not pending:
+            return Response(success=False, message="确认已失效，请重新点击「清空记录」")
+        history = self._load_history()
+        self.del_data(HISTORY_CONFIRM_KEY)
+        if not history:
+            return Response(success=True, message="暂无推送记录，无需清理")
+        self.save_data("history", [])
+        logger.info(f"MeoW 已永久删除 {len(history)} 条推送记录")
+        return Response(success=True, message=f"已永久删除 {len(history)} 条推送记录")
+
+    def api_cancel_clear_history(self) -> Response:
+        """取消等待确认的清空请求。"""
+        self.del_data(HISTORY_CONFIRM_KEY)
+        return Response(success=True, message="已取消清空")
 
     def api_send(self, body: MeoWSendRequest) -> Response:
         if not self.get_state():
