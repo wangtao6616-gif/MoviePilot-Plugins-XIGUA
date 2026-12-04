@@ -95,7 +95,7 @@ class MeoWMsg(_PluginBase):
     plugin_name = "MeoW消息通知"
     plugin_desc = "适配 MoviePilot V3：实探海报比例智能双布局、锁屏净化、原位切图、详情历史与智能体联动。"
     plugin_icon = "MeoW_A.png"
-    plugin_version = "2.9.2"
+    plugin_version = "2.9.3"
     plugin_author = "XIGUA"
     author_url = "https://github.com/wangtao6616-gif"
     plugin_config_prefix = "meowmsg_"
@@ -424,7 +424,7 @@ class MeoWMsg(_PluginBase):
                                             "label": "卡片宽度校准（vp）",
                                             "type": "number",
                                             "placeholder": str(DEFAULT_CARD_WIDTH),
-                                            "hint": "默认 260，用于估算高度。图文随可用宽度缩放到校准尺寸",
+                                            "hint": "默认 260，用于估算自动高度与字号。图文比例随显示宽度变化",
                                             "persistent-hint": True,
                                         },
                                     }

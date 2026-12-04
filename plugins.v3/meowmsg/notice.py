@@ -298,6 +298,13 @@ def _actions_height_rem(labels: list[str]) -> float:
     return height + row_height
 
 
+def _action_labels(buttons: list[tuple[str, str]], extra_image: tuple[str, str] | None) -> list[str]:
+    labels = [label for label, _ in buttons]
+    if extra_image:
+        labels.insert(0, f"{extra_image[0]} ⇄")
+    return labels
+
+
 def estimate_html_height(
     layout: str,
     ratio: float,
@@ -314,8 +321,8 @@ def estimate_html_height(
 
     cw = max(180, min(500, int(card_width or DEFAULT_CARD_WIDTH)))
     body = _measure_body(layout, ratio, sections, font_rem)
-    # 副图按已分配的 WebView 高度缩放，切图只增加按钮这一行的空间。
-    total_height = 2 + body.height + _actions_height_rem(action_labels) + font_rem * 0.65
+    # 给 WebView 的字体和换行差异留一行余量。副图沿用主视图分配到的高度。
+    total_height = 2 + body.height + _actions_height_rem(action_labels) + font_rem * _LINE_HEIGHT
     return max(32, ceil(total_height * cw / 100))
 
 
@@ -329,12 +336,13 @@ def _lockscreen_preview(text: str, *, has_picture: bool) -> str:
 
 
 def _build_css(
-    layout: str, body: _CardBody, font_rem: float, card_width: int, sections: list[tuple[str, str]], *,
-    has_actions: bool, has_extra: bool, compact: bool,
+    layout: str, body: _CardBody, font_rem: float, sections: list[tuple[str, str]],
+    action_labels: list[str], *, has_extra: bool, compact: bool,
 ) -> str:
     """完整与极简卡片共享字号、海报尺寸和深色模式，只携带当前版式用到的规则。"""
     rules = [
-        f"html{{font-size:min(1vw,{card_width / 100:g}px)}}",
+        # MeoW 的 WebView 可能整体缩放宽视口。用相对宽度保持图文比例。
+        "html{font-size:1vw}",
         "body{margin:0;font-size:0;line-height:0;color:transparent}",
         f".c{{font:{font_rem:g}rem/{_LINE_HEIGHT} sans-serif;color:#222;overflow-wrap:anywhere;"
         "-webkit-text-size-adjust:100%;padding:1rem 0}",
@@ -346,12 +354,15 @@ def _build_css(
         if any(heading for heading, _ in sections):
             rules.append(".h{font-weight:600}.h+.b{margin-top:.6rem}")
     if layout == "portrait":
+        limit = ""
         if body.wrap:
             rules.append(f".r{{display:flow-root}}.r>:first-child{{float:left;margin-right:{_POSTER_GAP_REM}rem}}")
         else:
             rules.append(f".r{{display:flex;align-items:center;gap:{_POSTER_GAP_REM}rem}}.t{{min-width:0;flex:1}}")
+            reserved = 2 + _actions_height_rem(action_labels)
+            limit = f"max-height:max(12rem,100vh - {reserved:.4g}rem);"
         rules.append(
-            f".p{{width:{body.poster_width:.4g}rem;height:{body.poster_height:.4g}rem;"
+            f".p{{width:{body.poster_width:.4g}rem;height:{body.poster_height:.4g}rem;{limit}"
             "display:block;object-fit:contain;border-radius:2rem}"
         )
     elif layout == "landscape":
@@ -359,7 +370,7 @@ def _build_css(
             f".p{{width:min(100%,100rem);height:{body.poster_height:.4g}rem;object-fit:cover;"
             "border-radius:3rem;margin:0 auto 2.4rem;display:block}"
         )
-    if has_actions:
+    if action_labels:
         padding_y, padding_x = _ACTION_PADDING_REM
         rules.append(
             f".g{{display:flex;flex-wrap:wrap;gap:{_ACTION_GAP_REM}rem;margin-top:{_ACTION_TOP_REM}rem}}"
@@ -372,7 +383,7 @@ def _build_css(
             ".v img{width:100%;max-height:calc(100vh - 14rem);object-fit:contain;"
             "border-radius:3rem;display:block;margin-bottom:2rem}"
         )
-    dark = ".c{color:#eee}" + (".k{background:#32285a;color:#d6ccff}" if has_actions else "")
+    dark = ".c{color:#eee}" + (".k{background:#32285a;color:#d6ccff}" if action_labels else "")
     rules.append(f"@media(prefers-color-scheme:dark){{{dark}}}")
     return "".join(rules)
 
@@ -400,10 +411,9 @@ def render_html(
     preview_text: str = "",
     ratio: float = 2 / 3,
     font_rem: float = _DEFAULT_FONT_REM,
-    card_width: int = DEFAULT_CARD_WIDTH,
     compact: bool = False,
 ) -> str:
-    """构建带锁屏摘要的 HTML 卡片，按可用宽度缩放到校准尺寸。"""
+    """构建带锁屏摘要的 HTML 卡片，按 WebView 可用宽度排版。"""
     body = _measure_body(layout, ratio, sections, font_rem)
     sec_html = escape(sections[0][1]) if compact else _render_sections(sections)
 
@@ -418,9 +428,10 @@ def render_html(
     else:
         main_body = sec_html
 
+    action_labels = _action_labels(buttons, extra_image)
     actions: list[str] = []
     if extra_image:
-        actions.append(f'<label class=k for=w>{escape(extra_image[0])} ⇄</label>')
+        actions.append(f'<label class=k for=w>{escape(action_labels[0])}</label>')
     for label, url in buttons:
         actions.append(f'<a class=k href="{escape(url)}">{escape(label)}</a>')
     act_html = f'<div class=g>{"".join(actions)}</div>' if actions else ""
@@ -437,8 +448,7 @@ def render_html(
         content = f"{main_body}{act_html}"
 
     css = _build_css(
-        layout, body, font_rem, card_width, sections,
-        has_actions=bool(actions), has_extra=bool(extra_image), compact=compact,
+        layout, body, font_rem, sections, action_labels, has_extra=bool(extra_image), compact=compact,
     )
     preview = _lockscreen_preview(preview_text, has_picture=bool(picture))
     return f"{preview}<style>{css}</style><div class=c>{content}</div>"
@@ -450,12 +460,12 @@ def _mini_text(text: str) -> str:
 
 def render_mini_image_html(
     layout: str, picture: str, text: str, *,
-    ratio: float = 2 / 3, font_rem: float = _DEFAULT_FONT_REM, card_width: int = DEFAULT_CARD_WIDTH,
+    ratio: float = 2 / 3, font_rem: float = _DEFAULT_FONT_REM,
 ) -> str:
     """413 时使用短摘要和同一套海报排版重试。"""
     return render_html(
         layout, picture, [("", _mini_text(text))], [],
-        ratio=ratio, font_rem=font_rem, card_width=card_width, preview_text=text, compact=True,
+        ratio=ratio, font_rem=font_rem, preview_text=text, compact=True,
     )
 
 
@@ -522,7 +532,6 @@ def _fit_sections_to_budget(
     *,
     ratio: float,
     font_rem: float,
-    card_width: int,
 ) -> tuple[str, list[tuple[str, str]], list[str]]:
     """超预算时先缩短正文，再去掉副图，返回实际参与高度计算的内容。"""
     trimmed_sections = [
@@ -536,14 +545,11 @@ def _fit_sections_to_budget(
     ):
         html = render_html(
             layout, picture, used_sections, used_buttons,
-            extra_image=extra, preview_text=preview_text, ratio=ratio, font_rem=font_rem, card_width=card_width,
+            extra_image=extra, preview_text=preview_text, ratio=ratio, font_rem=font_rem,
         )
         if len(html.encode("utf-16-le")) // 2 <= _HTML_MSG_BUDGET:
             break
-    action_labels = [label for label, _ in used_buttons]
-    if extra:
-        action_labels.insert(0, f"{extra[0]} ⇄")
-    return html, used_sections, action_labels
+    return html, used_sections, _action_labels(used_buttons, extra)
 
 
 def build_notice(
@@ -668,7 +674,7 @@ def build_notice(
 
         html, used_sections, action_labels = _fit_sections_to_budget(
             final_layout, picture, sections, buttons, extra_image, text,
-            ratio=ratio, font_rem=font_rem, card_width=card_width,
+            ratio=ratio, font_rem=font_rem,
         )
         calc_height = estimate_html_height(
             final_layout,
@@ -681,7 +687,7 @@ def build_notice(
         )
         if picture:
             mini_html = render_mini_image_html(
-                final_layout, picture, text, ratio=ratio, font_rem=font_rem, card_width=card_width,
+                final_layout, picture, text, ratio=ratio, font_rem=font_rem,
             )
             mini_height = estimate_html_height(
                 final_layout,

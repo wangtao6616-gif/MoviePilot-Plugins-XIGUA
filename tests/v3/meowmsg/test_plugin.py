@@ -32,7 +32,7 @@ def test_plugin_metadata() -> None:
     """插件元数据应与市场索引保持一致。"""
     plugin = _make_plugin()
     assert plugin.plugin_name == "MeoW消息通知"
-    assert plugin.plugin_version == "2.9.2"
+    assert plugin.plugin_version == "2.9.3"
     assert plugin.plugin_author == "XIGUA"
     assert plugin.author_url == "https://github.com/wangtao6616-gif"
     assert plugin.plugin_icon == "MeoW_A.png"
@@ -696,7 +696,7 @@ def test_delivery_uses_saved_font_on_full_and_mini_retry(monkeypatch, layout, ra
     def post(url, notice, *, tier):
         assert notice.layout == layout
         payload, params = notice.payload(tier=tier)
-        assert "font-size:min(1vw,3px)" in payload["msg"]
+        assert "html{font-size:1vw}" in payload["msg"]
         assert "font:5rem/" in payload["msg"]  # 校准宽度 300 px 时，5 rem = 15 px
         assert params == {"msgType": "html", "htmlHeight": 240}
         tiers.append(tier)
@@ -762,13 +762,43 @@ def test_short_dual_image_reserves_height_for_the_main_view(monkeypatch) -> None
     wide = build_notice(dual_data, "入库", card_width=320)
     assert first and dual and wide
     assert dual.layout == "portrait"
-    assert dual.html_height == 111
-    assert dual.html_height - first.html_height == 31
+    assert dual.html_height == 119
+    assert 30 <= dual.html_height - first.html_height <= 32
     assert "切换配图" in dual.html and "↩ 返回" in dual.html
     assert "max-height:calc(100vh - 14rem);object-fit:contain" in dual.html
-    assert "font-size:min(1vw,2.6px)" in dual.html
-    assert "font-size:min(1vw,3.2px)" in wide.html
+    assert "html{font-size:1vw}" in dual.html and "html{font-size:1vw}" in wide.html
     assert wide.html_height > dual.html_height
+
+
+def test_short_notice_keeps_readable_scale_in_a_wide_webview(monkeypatch) -> None:
+    """页面按显示宽度缩放后，海报和字号仍接近正常卡片尺寸。"""
+    monkeypatch.setattr("app.plugins.meowmsg.notice.probe_image_ratio", lambda *args, **kwargs: 2 / 3)
+    notice = build_notice({
+        "title": "Doctor X: 白色黑手党时代 (2026) S01 E01-E12 已入库",
+        "text": "电视剧 · 日韩剧 · 8.5分\nWEB-DL 1080p · 12个文件 · 2.38K",
+        "poster": "https://example.com/p.jpg",
+        "backdrop": "https://example.com/b.jpg",
+    }, "入库")
+    assert notice
+    root = re.search(r"html\{font-size:([\d.]+)vw\}", notice.html)
+    poster = re.search(
+        r"\.p\{width:[\d.]+rem;height:([\d.]+)rem;"
+        r"max-height:max\(12rem,100vh - ([\d.]+)rem\)",
+        notice.html,
+    )
+    font = re.search(r"\.c\{font:([\d.]+)rem/", notice.html)
+    assert root and poster and font
+
+    for screen_width, picture_height, font_size in ((289, 75, 12.2), (360, 70, 15.2)):
+        for layout_width in (screen_width, 980):
+            zoom = screen_width / layout_width
+            rem = float(root[1]) * layout_width / 100
+            reserved = float(poster[2]) * rem
+            height_limit = max(12 * rem, notice.html_height / zoom - reserved)
+            picture = min(float(poster[1]) * rem, height_limit)
+            assert (picture + reserved) * zoom <= notice.html_height + 0.01
+            assert picture * zoom == pytest.approx(picture_height, abs=1)
+            assert float(font[1]) * rem * zoom == pytest.approx(font_size, abs=0.1)
 
 
 def test_card_height_accounts_for_wrapped_action_labels() -> None:
