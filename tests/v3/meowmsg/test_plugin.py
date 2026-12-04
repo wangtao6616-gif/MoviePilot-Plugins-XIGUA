@@ -30,7 +30,7 @@ def test_plugin_metadata() -> None:
     """插件元数据应与市场索引保持一致。"""
     plugin = _make_plugin()
     assert plugin.plugin_name == "MeoW消息通知"
-    assert plugin.plugin_version == "2.8.1"
+    assert plugin.plugin_version == "2.8.2"
     assert plugin.plugin_author == "XIGUA"
     assert plugin.author_url == "https://github.com/wangtao6616-gif"
     assert plugin.plugin_icon == "MeoW_A.png"
@@ -194,6 +194,8 @@ def _stateful_plugin(history: list[dict[str, Any]] | None = None) -> MeoWMsg:
 def test_api_clear_history_only_registers_confirmation() -> None:
     """第一步只登记请求，推送记录保持不变。"""
     plugin = _stateful_plugin([_record("a"), _record("b")])
+    stats = {"success": 2, "failed": 1, "last_time": "2026-12-03 10:00:00"}
+    plugin.store["stats"] = stats.copy()
 
     response = plugin.api_clear_history()
 
@@ -201,6 +203,7 @@ def test_api_clear_history_only_registers_confirmation() -> None:
     assert "2 条" in response.message
     assert "确认" in response.message
     assert [item["title"] for item in plugin.store["history"]] == ["a", "b"]  # type: ignore[union-attr]
+    assert plugin.store["stats"] == stats
     pending = plugin.store["history_confirm"]
     assert isinstance(pending, dict)
     assert pending["count"] == 2
@@ -219,17 +222,42 @@ def test_api_clear_history_without_records_is_noop() -> None:
 
 
 def test_api_confirm_clear_history_deletes_permanently() -> None:
-    """确认后永久删除推送记录，不留下任何备份。"""
+    """确认后永久删除推送记录并重置统计。"""
     plugin = _stateful_plugin([_record("a"), _record("b")])
+    plugin.store["stats"] = {"success": 30, "failed": 3, "last_time": "2026-12-03 10:00:00"}
     plugin.store["history_confirm"] = _pending()
 
     response = plugin.api_confirm_clear_history()
 
     assert response.success is True
     assert "永久删除" in response.message
-    assert plugin.store["history"] == []
+    data = plugin.api_history().data
+    assert data["history"] == []
+    assert data["stats"] == {"success": 0, "failed": 0, "last_time": "-"}
     assert "history_confirm" not in plugin.store
     assert "history_backup" not in plugin.store
+
+
+def test_api_confirm_clear_history_can_retry_after_stats_delete_fails(monkeypatch) -> None:
+    """清理统计失败时保留确认请求，重试可完成清理。"""
+    plugin = _stateful_plugin([_record("a")])
+    plugin.store["stats"] = {"success": 1, "failed": 0, "last_time": "2026-12-03 10:00:00"}
+    assert plugin.api_clear_history().success is True
+    delete = plugin.del_data
+
+    def fail_stats_delete(key):
+        if key == "stats":
+            raise RuntimeError("写入失败")
+        return delete(key)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(plugin, "del_data", fail_stats_delete)
+        with pytest.raises(RuntimeError, match="写入失败"):
+            plugin.api_confirm_clear_history()
+
+    assert "history_confirm" in plugin.store
+    assert plugin.api_confirm_clear_history().success is True
+    assert plugin.api_history().data["stats"]["success"] == 0
 
 
 def test_api_confirm_clear_history_requires_pending() -> None:
@@ -257,8 +285,10 @@ def test_api_confirm_clear_history_after_expiry_fails() -> None:
 
 
 def test_api_cancel_clear_history_keeps_records() -> None:
-    """取消确认后记录保持不变。"""
+    """取消确认后记录和统计保持不变。"""
     plugin = _stateful_plugin([_record("a")])
+    stats = {"success": 26, "failed": 1, "last_time": "2026-12-03 10:00:00"}
+    plugin.store["stats"] = stats.copy()
     plugin.store["history_confirm"] = _pending()
 
     response = plugin.api_cancel_clear_history()
@@ -267,6 +297,7 @@ def test_api_cancel_clear_history_keeps_records() -> None:
     assert "已取消" in response.message
     assert "history_confirm" not in plugin.store
     assert len(plugin.store["history"]) == 1  # type: ignore[arg-type]
+    assert plugin.store["stats"] == stats
 
 
 def test_get_page_shows_confirmation_after_first_click() -> None:
@@ -282,7 +313,8 @@ def test_get_page_shows_confirmation_after_first_click() -> None:
     text = json.dumps(plugin.get_page(), ensure_ascii=False)
 
     assert "确认永久删除" in text
-    assert "删除后无法恢复" in text
+    assert "重置统计" in text
+    assert "操作后无法恢复" in text
     assert '"/plugin/MeoWMsg/history/clear/confirm"' in text
     assert '"/plugin/MeoWMsg/history/clear/cancel"' in text
     assert "清空记录" not in text
@@ -307,14 +339,37 @@ def test_get_page_clear_action_requires_confirmation() -> None:
     assert '"/plugin/MeoWMsg/history/clear"' in text
 
 
+def test_clear_history_can_reset_stats_left_by_old_version() -> None:
+    """旧版已清空列表时，仍可通过详情页清掉残留的统计。"""
+    plugin = _stateful_plugin()
+    plugin.store["stats"] = {"success": 26, "failed": 0, "last_time": "2026-12-03 10:00:00"}
+
+    page = json.dumps(plugin.get_page(), ensure_ascii=False)
+    assert "26 / 0" in page
+    assert "暂无推送记录" in page
+    assert '"/plugin/MeoWMsg/history/clear"' in page
+
+    assert plugin.api_clear_history().success is True
+    assert plugin.api_history().data["stats"]["success"] == 26
+    assert "确认重置成功 / 失败统计？" in json.dumps(plugin.get_page(), ensure_ascii=False)
+    assert plugin.api_confirm_clear_history().success is True
+
+    page = json.dumps(plugin.get_page(), ensure_ascii=False)
+    assert "0 / 0" in page
+    assert "最近更新 -" in page
+    assert "清空记录" not in page
+    assert plugin.get_dashboard("overview")[1]["subtitle"] == "成功 0 · 失败 0"
+
+    notice = Notice(title="新通知", text="正文", html="", html_height=0, url="", category="插件")
+    plugin._record_delivery(notice, True, "OK")
+    data = plugin.api_history().data
+    assert data["stats"] == {"success": 1, "failed": 0, "last_time": data["history"][0]["time"]}
+    assert [item["title"] for item in data["history"]] == ["新通知"]
+
+
 def test_get_page_hides_clear_action_when_empty() -> None:
-    """历史为空且没有待确认请求时，页面不提供清空入口。"""
-    plugin = _make_plugin()
-    data = {
-        "stats": {"success": 3, "failed": 0, "last_time": "2026-12-03 10:00:00"},
-        "history": [],
-    }
-    plugin.get_data = lambda key: data.get(key)  # type: ignore[method-assign]
+    """历史和统计均为空时，页面不提供清空入口。"""
+    plugin = _stateful_plugin()
 
     text = json.dumps(plugin.get_page(), ensure_ascii=False)
 

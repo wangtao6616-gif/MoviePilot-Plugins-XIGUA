@@ -43,7 +43,7 @@ https://github.com/wangtao6616-gif/MoviePilot-Plugins-XIGUA
 - **原位切图**：通知同时携带海报与剧照时，点击配图即可在卡片内原位切换，不跳转外部页面。
 - 插件按 MeoW 使用的 UTF-16 代码单元预估正文长度。服务端返回 413 时，依次尝试极简保图卡片和纯文本摘要。
 - **V3 联动**：配置页、带版式标注的推送历史详情页、仪表板与移动端小组件、工作流动作、AI 智能体工具与插件 API 均已接入。
-- **推送记录清理（二次确认）**：详情页点「清空记录」只登记请求，需在 60 秒内点「确认删除」才会永久清空，删除后不可恢复；累计成功/失败统计保留，也可调用 `POST /history/clear`、`POST /history/clear/confirm`、`POST /history/clear/cancel` 接口操作。
+- **推送记录清理（二次确认）**：详情页点「清空记录」，在 60 秒内点「确认删除」即可永久清空列表，同时重置成功/失败统计和最近更新时间。列表为空时也可清理旧统计。
 
 ## 插件 API
 
@@ -51,7 +51,7 @@ https://github.com/wangtao6616-gif/MoviePilot-Plugins-XIGUA
 | --- | --- | --- | --- |
 | GET | `/api/v1/plugin/MeoWMsg/history` | bear | 查询运行状态、推送统计与最近 30 条推送记录 |
 | POST | `/api/v1/plugin/MeoWMsg/history/clear` | bear | 登记清空请求，等待二次确认 |
-| POST | `/api/v1/plugin/MeoWMsg/history/clear/confirm` | bear | 确认清空：永久删除推送记录，不可恢复 |
+| POST | `/api/v1/plugin/MeoWMsg/history/clear/confirm` | bear | 永久删除推送记录并重置统计和最近更新时间 |
 | POST | `/api/v1/plugin/MeoWMsg/history/clear/cancel` | bear | 取消尚未确认的清空请求 |
 | POST | `/api/v1/plugin/MeoWMsg/send` | bear | 使用当前配置发送一条图文或纯文本通知 |
 

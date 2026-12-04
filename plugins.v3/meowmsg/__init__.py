@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Mapping
 from datetime import datetime
+from threading import Lock
 from typing import Any, Optional, Tuple, Type
 from urllib.parse import quote, urlsplit
 
@@ -36,6 +37,7 @@ from .notice import (
 DEFAULT_SERVER = "https://api.chuckfang.com"
 PLUGIN_REPO_URL = "https://github.com/wangtao6616-gif/MoviePilot-Plugins-XIGUA"
 HISTORY_LIMIT = 30
+EMPTY_STATS = {"success": 0, "failed": 0, "last_time": "-"}
 # 清空确认有效期（秒）：第一步点「清空记录」后需在该时间内再次确认，确认即永久删除
 HISTORY_CONFIRM_TTL_SECONDS = 60
 HISTORY_CONFIRM_KEY = "history_confirm"
@@ -89,7 +91,7 @@ class MeoWMsg(_PluginBase):
     plugin_name = "MeoW消息通知"
     plugin_desc = "适配 MoviePilot V3：实探海报比例智能双布局、锁屏净化、原位切图、详情历史与智能体联动。"
     plugin_icon = "MeoW_A.png"
-    plugin_version = "2.8.1"
+    plugin_version = "2.8.2"
     plugin_author = "XIGUA"
     author_url = "https://github.com/wangtao6616-gif"
     plugin_config_prefix = "meowmsg_"
@@ -110,6 +112,7 @@ class MeoWMsg(_PluginBase):
     _html_height = 0
     _icon_url = MP_ICON
     _test_scheduled = False
+    _history_lock = Lock()
 
     def init_plugin(self, config: dict | None = None) -> None:
         """重新读取当前实例配置，保留旧版配置字段兼容性。"""
@@ -503,7 +506,7 @@ class MeoWMsg(_PluginBase):
     def _load_stats(self) -> dict[str, Any]:
         stats = self.get_data("stats")
         if not isinstance(stats, dict):
-            return {"success": 0, "failed": 0, "last_time": "-"}
+            return EMPTY_STATS.copy()
         return {
             "success": int(stats.get("success") or 0),
             "failed": int(stats.get("failed") or 0),
@@ -533,19 +536,15 @@ class MeoWMsg(_PluginBase):
         return {"count": count}
 
     def _record_delivery(self, notice: Notice, ok: bool, detail: str, *, compact: bool = False) -> None:
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        stats = self._load_stats()
-        if ok:
-            stats["success"] += 1
-        else:
-            stats["failed"] += 1
-        stats["last_time"] = now
-        self.save_data("stats", stats)
+        with self._history_lock:
+            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            stats = self._load_stats()
+            stats["success" if ok else "failed"] += 1
+            stats["last_time"] = now
+            self.save_data("stats", stats)
 
-        history = self._load_history()
-        history.insert(
-            0,
-            {
+            history = self._load_history()
+            record = {
                 "time": now,
                 "category": notice.category or "其它",
                 "title": notice.title or "MoviePilot",
@@ -553,14 +552,15 @@ class MeoWMsg(_PluginBase):
                 "height": notice.html_height if (notice.html and not compact) else 0,
                 "ok": ok,
                 "detail": detail,
-            },
-        )
-        self.save_data("history", history[:HISTORY_LIMIT])
+            }
+            self.save_data("history", [record, *history[:HISTORY_LIMIT - 1]])
 
     def get_page(self) -> list[dict]:
         """返回插件详情页：状态概览卡片 + 最近推送记录表。"""
-        stats = self._load_stats()
-        history = self._load_history()
+        with self._history_lock:
+            stats = self._load_stats()
+            history = self._load_history()
+            pending = self._load_confirm()
         layout_map = {"auto": "智能双布局", "portrait": "左图右文", "landscape": "上图下文"}
         ready = self.get_state()
 
@@ -602,9 +602,13 @@ class MeoWMsg(_PluginBase):
             for label, value, color in summary_cards
         ]
 
-        pending = self._load_confirm()
         if pending:
             # 二次确认：只有第一步登记过请求，才会出现永久删除入口
+            count = pending["count"]
+            prompt = (
+                f"确认永久删除 {count} 条推送记录并重置统计？" if count
+                else "确认重置成功 / 失败统计？"
+            )
             toolbar = {
                 "component": "div",
                 "props": {"class": "d-flex align-center justify-space-between flex-wrap gap-2 mb-2"},
@@ -613,8 +617,7 @@ class MeoWMsg(_PluginBase):
                         "component": "span",
                         "props": {"class": "text-caption text-error font-weight-medium"},
                         "text": (
-                            f"确认永久删除 {pending['count']} 条推送记录？删除后无法恢复，"
-                            f"请在 {HISTORY_CONFIRM_TTL_SECONDS} 秒内确认。"
+                            f"{prompt}操作后无法恢复，请在 {HISTORY_CONFIRM_TTL_SECONDS} 秒内确认。"
                         ),
                     },
                     {
@@ -659,7 +662,7 @@ class MeoWMsg(_PluginBase):
             }
         else:
             buttons: list[dict[str, Any]] = []
-            if history:
+            if history or stats != EMPTY_STATS:
                 buttons.append(
                     {
                         "component": "VBtn",
@@ -839,8 +842,9 @@ class MeoWMsg(_PluginBase):
     def get_dashboard(self, key: str, **kwargs) -> Optional[Tuple[dict[str, Any], dict[str, Any], list[dict]]]:
         if key != "overview":
             return None
-        stats = self._load_stats()
-        recent = self._load_history()[:5]
+        with self._history_lock:
+            stats = self._load_stats()
+            recent = self._load_history()[:5]
         cols = {"cols": 12, "md": 6}
         attrs = {"title": "MeoW 消息通知", "subtitle": f"成功 {stats['success']} · 失败 {stats['failed']}", "border": True}
 
@@ -906,7 +910,7 @@ class MeoWMsg(_PluginBase):
                 "methods": ["POST"],
                 "auth": "bear",
                 "summary": "登记清空推送记录请求",
-                "description": "第一步：记录待清空的推送条数，等待用户在详情页二次确认",
+                "description": "第一步：登记推送记录与统计的清空请求，等待用户在详情页二次确认",
             },
             {
                 "path": "/history/clear/confirm",
@@ -914,7 +918,7 @@ class MeoWMsg(_PluginBase):
                 "methods": ["POST"],
                 "auth": "bear",
                 "summary": "确认清空推送记录",
-                "description": "第二步：确认后永久删除推送记录，不做备份、无法恢复",
+                "description": "第二步：确认后永久删除推送记录并重置成功/失败统计和最近更新时间",
             },
             {
                 "path": "/history/clear/cancel",
@@ -935,6 +939,9 @@ class MeoWMsg(_PluginBase):
         ]
 
     def api_history(self) -> Response:
+        with self._history_lock:
+            stats = self._load_stats()
+            history = self._load_history()
         return Response(
             success=True,
             data={
@@ -943,43 +950,47 @@ class MeoWMsg(_PluginBase):
                 "layout_mode": self._layout_mode,
                 "card_width": self._card_width,
                 "body_font_size": self._body_font_size,
-                "stats": self._load_stats(),
-                "history": self._load_history(),
+                "stats": stats,
+                "history": history,
             },
         )
 
     def api_clear_history(self) -> Response:
         """第一步：登记待确认的清空请求，等待用户二次确认。"""
-        history = self._load_history()
-        if not history:
-            self.del_data(HISTORY_CONFIRM_KEY)
-            return Response(success=True, message="暂无推送记录，无需清理")
-        self.save_data(
-            HISTORY_CONFIRM_KEY,
-            {"ts": datetime.now().timestamp(), "count": len(history)},
-        )
-        logger.info(f"MeoW 已登记清空请求，等待二次确认：{len(history)} 条")
+        with self._history_lock:
+            count = len(self._load_history())
+            if not count and self._load_stats() == EMPTY_STATS:
+                self.del_data(HISTORY_CONFIRM_KEY)
+                return Response(success=True, message="暂无推送记录和统计，无需清理")
+            self.save_data(
+                HISTORY_CONFIRM_KEY,
+                {"ts": datetime.now().timestamp(), "count": count},
+            )
+        logger.info(f"MeoW 已登记清空请求，等待二次确认：{count} 条")
+        action = f"清空 {count} 条记录并重置统计" if count else "重置推送统计"
         return Response(
             success=True,
-            message=f"请在 {HISTORY_CONFIRM_TTL_SECONDS} 秒内确认清空 {len(history)} 条记录",
+            message=f"请在 {HISTORY_CONFIRM_TTL_SECONDS} 秒内确认{action}",
         )
 
     def api_confirm_clear_history(self) -> Response:
-        """第二步：确认后永久删除推送记录，不做任何备份。"""
-        pending = self._load_confirm()
-        if not pending:
-            return Response(success=False, message="确认已失效，请重新点击「清空记录」")
-        history = self._load_history()
-        self.del_data(HISTORY_CONFIRM_KEY)
-        if not history:
-            return Response(success=True, message="暂无推送记录，无需清理")
-        self.save_data("history", [])
-        logger.info(f"MeoW 已永久删除 {len(history)} 条推送记录")
-        return Response(success=True, message=f"已永久删除 {len(history)} 条推送记录")
+        """第二步：确认后永久删除推送记录并重置统计。"""
+        with self._history_lock:
+            if not self._load_confirm():
+                return Response(success=False, message="确认已失效，请重新点击「清空记录」")
+            count = len(self._load_history())
+            self.save_data("history", [])
+            self.del_data("stats")
+            # 两项数据都清理完成后再移除确认请求，以便写入失败时重试。
+            self.del_data(HISTORY_CONFIRM_KEY)
+        message = f"已永久删除 {count} 条推送记录并重置统计" if count else "已重置推送统计"
+        logger.info(f"MeoW {message}")
+        return Response(success=True, message=message)
 
     def api_cancel_clear_history(self) -> Response:
         """取消等待确认的清空请求。"""
-        self.del_data(HISTORY_CONFIRM_KEY)
+        with self._history_lock:
+            self.del_data(HISTORY_CONFIRM_KEY)
         return Response(success=True, message="已取消清空")
 
     def api_send(self, body: MeoWSendRequest) -> Response:
