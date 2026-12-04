@@ -1,0 +1,36 @@
+from app.sdk.plugin import _PluginBase
+
+
+class ${plugin_id}(_PluginBase):
+    """${plugin_id} 的 MoviePilot V3 插件入口。"""
+
+    plugin_name = ${name}
+    plugin_desc = ${description}
+    plugin_icon = ${icon}
+    plugin_version = ${version}
+    plugin_author = ${author}
+    author_url = "https://github.com/wangtao6616-gif"
+    plugin_config_prefix = "${directory}_"
+    plugin_order = 50
+    auth_level = ${level}
+    _enabled = False
+
+    def init_plugin(self, config: dict | None = None) -> None:
+        """应用当前实例的配置。"""
+        self._enabled = bool((config or {}).get("enabled", False))
+
+    def get_state(self) -> bool:
+        return self._enabled
+
+    def get_api(self) -> list[dict]:
+        return []
+
+    def get_form(self) -> tuple[list[dict], dict]:
+        switch = {"component": "VSwitch", "props": {"model": "enabled", "label": "启用插件"}}
+        return [{"component": "VForm", "content": [switch]}], {"enabled": False}
+
+    def get_page(self) -> None:
+        return None
+
+    def stop_service(self) -> None:
+        self._enabled = False

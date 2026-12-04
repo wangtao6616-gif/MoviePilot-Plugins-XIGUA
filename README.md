@@ -15,7 +15,9 @@
 │       ├── notice.py        # 通知内容构建
 │       └── README.md        # 插件使用说明
 ├── icons/                   # 插件图标
-└── scripts/check_versions.py # 版本一致性自检
+└── scripts/
+    ├── new_plugin.py        # 创建 V3 插件并登记到市场
+    └── check_versions.py    # 索引和版本一致性自检
 ```
 
 ## 添加到 MoviePilot
@@ -36,11 +38,17 @@ PLUGIN_MARKET=https://github.com/jxxghp/MoviePilot-Plugins,https://github.com/wa
 
 ## 新增一个 V3 插件
 
-1. 新建 `plugins.v3/<类名小写>/`，主类写在 `__init__.py`，并声明 `plugin_name`、`plugin_desc`、`plugin_icon`、`plugin_version`、`plugin_author`、`author_url`、`plugin_config_prefix`。
-2. 在 `package.v3.json` 增加以插件 ID（类名）为键的条目，字段至少包含 `name`、`description`、`labels`、`version`、`icon`、`author`、`level`、`system_version`、`history`。
-3. 图标放进 `icons/`；索引里的 `icon` 写文件名（相对 `icons/`）或完整 HTTP(S) 地址。
-4. 有额外 Python 依赖时，在插件目录放 `pyproject.toml`，依赖写入 `[project].dependencies`。
-5. 运行 `python scripts/check_versions.py`，通过后提交并推送 `main`。
+在仓库根目录运行以下命令，将示例中的 ID、展示名和简介换成新插件的信息。
+
+```bash
+python scripts/new_plugin.py MediaReport --name "媒体周报" --description "汇总本周入库的影视作品" --labels "媒体库"
+```
+
+命令会创建 `plugins.v3/mediareport/__init__.py`，并在 `package.v3.json` 中追加独立的 `MediaReport` 条目。新插件从 `1.0.0` 开始，带启用开关，默认使用 MoviePilot 图标。`--labels` 可省略，默认标签为“实用工具”。
+
+在生成的目录里实现功能。自定义图标可放入 `icons/`，并同步修改类的 `plugin_icon` 和索引的 `icon`。额外 Python 依赖写在插件目录的 `pyproject.toml` 的 `[project].dependencies` 中。
+
+开发完成后运行 `python scripts/check_versions.py`，把新插件目录、市场索引和相关资源一起提交并推送到 `main`。已添加此源的用户刷新插件市场后，即可按展示名搜索。
 
 ## 版本规则
 
@@ -54,7 +62,7 @@ PLUGIN_MARKET=https://github.com/jxxghp/MoviePilot-Plugins,https://github.com/wa
 python scripts/check_versions.py
 ```
 
-会检查：索引条目是否有对应插件目录、版本三处是否一致、`history` 是否倒序、图标文件是否存在。
+脚本会检查 V3 源码目录和索引条目是否一一对应、主类名是否匹配、三处版本是否一致、`history` 是否倒序，以及本地图标是否存在。
 
 ## 安装方式说明
 
