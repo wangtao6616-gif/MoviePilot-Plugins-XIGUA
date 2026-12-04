@@ -4,8 +4,9 @@ import asyncio
 from collections.abc import Mapping
 from datetime import datetime
 from threading import Lock
-from typing import Any, Optional, Tuple, Type
+from typing import Any, Optional, Type
 from urllib.parse import quote, urlsplit
+from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
@@ -19,6 +20,7 @@ from app.sdk.logging import logger
 from app.sdk.network import RequestUtils
 from app.sdk.plugin import _PluginBase
 
+from .dashboard import build_overview_dashboard, build_overview_metrics
 from .notice import (
     DEFAULT_BODY_FONT_SIZE,
     DEFAULT_CARD_WIDTH,
@@ -33,9 +35,11 @@ from .notice import (
     web_url,
 )
 
-
 DEFAULT_SERVER = "https://api.chuckfang.com"
 PLUGIN_REPO_URL = "https://github.com/wangtao6616-gif/MoviePilot-Plugins-XIGUA"
+OVERVIEW_KEY = "overview"
+OVERVIEW_NAME = "MeoW 推送概览"
+OVERVIEW_TITLE = "MeoW 消息通知"
 HISTORY_LIMIT = 30
 EMPTY_STATS = {"success": 0, "failed": 0, "last_time": "-"}
 # 清空确认有效期（秒）：第一步点「清空记录」后需在该时间内再次确认，确认即永久删除
@@ -91,7 +95,7 @@ class MeoWMsg(_PluginBase):
     plugin_name = "MeoW消息通知"
     plugin_desc = "适配 MoviePilot V3：实探海报比例智能双布局、锁屏净化、原位切图、详情历史与智能体联动。"
     plugin_icon = "MeoW_A.png"
-    plugin_version = "2.8.2"
+    plugin_version = "2.9.1"
     plugin_author = "XIGUA"
     author_url = "https://github.com/wangtao6616-gif"
     plugin_config_prefix = "meowmsg_"
@@ -113,6 +117,7 @@ class MeoWMsg(_PluginBase):
     _icon_url = MP_ICON
     _test_scheduled = False
     _history_lock = Lock()
+    _dashboard_pop_id: str | None = None
 
     def init_plugin(self, config: dict | None = None) -> None:
         """重新读取当前实例配置，保留旧版配置字段兼容性。"""
@@ -825,71 +830,95 @@ class MeoWMsg(_PluginBase):
         ]
 
     # ------------------------------------------------------------------
-    # V3 仪表板 & 移动端自动小组件
+    # V3 仪表板 & 移动端小组件
     # ------------------------------------------------------------------
+    def _load_overview(self) -> tuple[dict[str, Any], list[Mapping[str, Any]]]:
+        """在持有历史锁时读取推送概览。"""
+        stats = self._load_stats()
+        history = [item for item in self._load_history() if isinstance(item, Mapping)][:HISTORY_LIMIT]
+        return stats, history
+
     def get_dashboard_meta(self) -> list[dict[str, str]]:
         if not self.get_state():
             return []
         return [
             {
-                "key": "overview",
-                "name": "MeoW 推送概览",
-                "description": "展示 MeoW 推送统计与最近 5 条通知记录",
+                "key": OVERVIEW_KEY,
+                "name": OVERVIEW_NAME,
+                "description": "展示 MeoW 推送指标、分类动态与全量历史弹窗",
                 "kind": "custom",
             }
         ]
 
-    def get_dashboard(self, key: str, **kwargs) -> Optional[Tuple[dict[str, Any], dict[str, Any], list[dict]]]:
-        if key != "overview":
+    def get_dashboard(self, key: str = OVERVIEW_KEY, **kwargs) -> tuple[dict[str, int], dict[str, Any], list[dict]] | None:
+        if key not in ("", OVERVIEW_KEY):
             return None
         with self._history_lock:
-            stats = self._load_stats()
-            recent = self._load_history()[:5]
+            stats, history = self._load_overview()
+            if self._dashboard_pop_id is None:
+                self._dashboard_pop_id = f"meow-pop-{uuid4().hex}"
+            pop_id = self._dashboard_pop_id
+        server = self._server.rstrip("/")
+        server_label = (
+            "官方节点" if server == DEFAULT_SERVER else urlsplit(web_url(server)).hostname or "自建节点"
+        )
         cols = {"cols": 12, "md": 6}
-        attrs = {"title": "MeoW 消息通知", "subtitle": f"成功 {stats['success']} · 失败 {stats['failed']}", "border": True}
-
-        if not recent:
-            elements = [
-                {
-                    "component": "div",
-                    "props": {"class": "text-body-2 text-medium-emphasis py-2"},
-                    "text": "暂无最近推送记录",
-                }
-            ]
-        else:
-            elements = [
-                {
-                    "component": "VList",
-                    "props": {"density": "compact", "lines": "one"},
-                    "content": [
-                        {
-                            "component": "VListItem",
-                            "props": {
-                                "title": item.get("title", "MoviePilot"),
-                                "subtitle": f"{item.get('time', '-')} · {item.get('category', '其它')} · {item.get('mode', '-')}",
-                            },
-                            "content": [
-                                {
-                                    "component": "template",
-                                    "props": {"v-slot:append": True},
-                                    "content": [
-                                        {
-                                            "component": "VChip",
-                                            "props": {
-                                                "size": "x-small",
-                                                "color": "success" if item.get("ok") else "error",
-                                            },
-                                            "text": "成功" if item.get("ok") else "失败",
-                                        }
-                                    ],
-                                }
-                            ],
-                        }
-                        for item in recent
-                    ],
-                }
-            ]
+        attrs = {
+            "title": OVERVIEW_TITLE,
+            "subtitle": f"成功 {stats['success']} · 失败 {stats['failed']}",
+            "border": False,
+            "refresh": 30,
+        }
+        elements = build_overview_dashboard(
+            stats,
+            history,
+            pop_id=pop_id,
+            ready=self.get_state(),
+            title=attrs["title"],
+            icon=self.plugin_icon,
+            server_label=server_label,
+            nickname=self._nickname,
+            render_mode=self._render_mode,
+            layout_mode=self._layout_mode,
+            card_width=self._card_width,
+            body_font_size=self._body_font_size,
+            history_limit=HISTORY_LIMIT,
+        )
         return cols, attrs, elements
+
+    def get_widgets(self) -> list[dict[str, str]]:
+        if not self.get_state():
+            return []
+        return [{
+            "key": OVERVIEW_KEY,
+            "name": OVERVIEW_NAME,
+            "kind": "metrics",
+            "description": "查看推送指标和最近四条通知",
+        }]
+
+    def get_widget_data(self, key: str = "") -> dict[str, Any] | None:
+        if key not in ("", OVERVIEW_KEY) or not self.get_state():
+            return None
+        with self._history_lock:
+            stats, history = self._load_overview()
+        return {
+            "title": OVERVIEW_TITLE,
+            "subtitle": f"成功 {stats['success']} · 失败 {stats['failed']}",
+            "kind": "metrics",
+            "metrics": build_overview_metrics(
+                stats, history, render_mode=self._render_mode, layout_mode=self._layout_mode,
+                body_font_size=self._body_font_size, history_limit=HISTORY_LIMIT,
+            ),
+            "items": [
+                {
+                    "id": f"notice-{index}",
+                    "title": clean(item.get("title")) or "MoviePilot",
+                    "subtitle": clean(item.get("category")) or "其它",
+                    "trailing": "已送达" if item.get("ok") else "失败",
+                }
+                for index, item in enumerate(history[:4])
+            ],
+        }
 
     # ------------------------------------------------------------------
     # V3 插件 API

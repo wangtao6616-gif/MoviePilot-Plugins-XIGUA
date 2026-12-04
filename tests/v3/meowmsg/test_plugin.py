@@ -3,11 +3,13 @@
 import json
 import re
 import time
+from collections.abc import Iterator
+from datetime import datetime
 from typing import Any
 
 import pytest
 
-from app.plugins.meowmsg import MeoWMsg, endpoint, message_type
+from app.plugins.meowmsg import MeoWMsg, dashboard, endpoint, message_type
 from app.plugins.meowmsg.notice import (
     Notice,
     build_notice,
@@ -30,7 +32,7 @@ def test_plugin_metadata() -> None:
     """插件元数据应与市场索引保持一致。"""
     plugin = _make_plugin()
     assert plugin.plugin_name == "MeoW消息通知"
-    assert plugin.plugin_version == "2.8.2"
+    assert plugin.plugin_version == "2.9.1"
     assert plugin.plugin_author == "XIGUA"
     assert plugin.author_url == "https://github.com/wangtao6616-gif"
     assert plugin.plugin_icon == "MeoW_A.png"
@@ -376,6 +378,217 @@ def test_get_page_hides_clear_action_when_empty() -> None:
     assert "暂无推送记录" in text
     assert "清空记录" not in text
     assert "确认永久删除" not in text
+
+
+def _dashboard_nodes(elements: list[dict]) -> Iterator[dict]:
+    for element in elements:
+        yield element
+        yield from _dashboard_nodes(element.get("content", []))
+
+
+def test_dashboard_overview_empty_and_layout_contract() -> None:
+    plugin = _stateful_plugin()
+    assert plugin.get_dashboard_meta() == []
+    assert plugin.get_dashboard("unknown") is None
+    cols, attrs, elements = plugin.get_dashboard("")
+    assert cols == {"cols": 12, "md": 6}
+    assert attrs == {
+        "title": "MeoW 消息通知", "subtitle": "成功 0 · 失败 0",
+        "border": False, "refresh": 30,
+    }
+    assert plugin.get_dashboard()[1] == attrs
+    style, card, _ = elements
+    assert style["component"] == "style"
+    assert {"meow-dash", "dashboard-grid-fill", "dashboard-work-card"} <= set(card["props"]["class"].split())
+    nodes = list(_dashboard_nodes([card]))
+    assert any("data-layout-size-source" in node.get("props", {}) for node in nodes)
+    assert {"未就绪", "暂无推送记录", "开启「保存后发送图文测试」可验证推送。"} <= {
+        node.get("text") for node in nodes
+    }
+    assert any(node.get("props", {}).get("href") == "#/plugins" for node in nodes)
+    for rule in (
+        ".dashboard-grid-content-measure", ".is-measuring-content", "block-size: auto !important",
+        ".is-manual-height .meow-dash", "max-block-size: 360px", "max-block-size: none",
+        "overflow-y: auto", "overscroll-behavior: contain", "font-variant-numeric: tabular-nums",
+        "container: meow-card / inline-size", ":popover-open",
+        "@container meow-card (min-width: 310px)", "@container meow-card (min-width: 460px)",
+        "@container meow-card (460px <= width < 680px)", "@container meow-card (min-width: 680px)",
+        '"icon title title status" "icon meta time status"',
+        ".meow-pop-dismiss", "pointer-events: auto", ".meow-btn-primary:hover { box-shadow:",
+    ):
+        assert rule in style["text"]
+    plugin.init_plugin({"enabled": True, "nickname": "meow"})
+    assert plugin.get_dashboard_meta()[0]["key"] == "overview"
+    assert any(node.get("text") == "运行中" for node in _dashboard_nodes(plugin.get_dashboard()[2]))
+
+
+def test_dashboard_history_marks_card_formats_and_escapes_dynamic_text() -> None:
+    unsafe_title = "<script>通知标题</script>"
+    unsafe_category = "<b>订阅</b>"
+    unsafe_detail = "<detail>服务端拒绝</detail>\n服务器返回失败"
+    unsafe_nickname = "<i>喵呜"
+    delivered = {**_record("下载完成"), "category": "下载通知", "mode": "摘要纯文本"}
+    failed = {
+        **_record(unsafe_title), "category": unsafe_category, "ok": False,
+        "height": 240, "detail": unsafe_detail,
+    }
+    plugin = _stateful_plugin([delivered, failed])
+    plugin.init_plugin({
+        "enabled": True, "server": "https://meow.example:8443/api", "nickname": unsafe_nickname,
+        "render_mode": "html", "layout_mode": "portrait", "card_width": 300, "body_font_size": 14,
+    })
+    _, _, elements = plugin.get_dashboard()
+    _, card, popover = elements
+    nodes = list(_dashboard_nodes(elements))
+    assert all(node["component"] not in {"template", "VList", "VListItem"} for node in nodes)
+    assert all("events" not in node and "html" not in node and "v-slot:append" not in node.get("props", {})
+               for node in nodes)
+    props_text = json.dumps([node.get("props", {}) for node in nodes], ensure_ascii=False)
+    texts = [node.get("text", "") for node in nodes]
+    for value in (unsafe_title, unsafe_category, unsafe_detail, unsafe_nickname):
+        assert any(value in text for text in texts)
+        assert value not in props_text
+    assert f"meow.example · @{unsafe_nickname}" in texts
+    assert "强制卡片 · 宽度 300vp · 字号 14px" in texts
+    assert "强制左图右文 · 14px" in texts
+
+    details, = (node for node in _dashboard_nodes([card]) if node["component"] == "details")
+    assert details["content"][0]["component"] == "summary"
+    assert "dashboard-grid-no-drag" in details["content"][0]["props"]["class"]
+    assert details["content"][1]["text"] == unsafe_detail
+    assert details["content"][1]["content"][0]["text"] == f"{failed['time']} · 左图右文 (240vp)"
+    controls = [node["content"] for node in _dashboard_nodes([card])
+                if node.get("props", {}).get("class") == "meow-item-status"]
+    assert [[child["component"] for child in status] for status in controls] == [["span"], ["span", "VIcon"]]
+    assert any(node.get("props", {}).get("icon") == "mdi-download-circle-outline" for node in nodes)
+    assert any(node.get("props", {}).get("icon") == "mdi-bookmark-check-outline" for node in nodes)
+
+    pop_rows = [node for node in _dashboard_nodes([popover]) if "data-ok" in node.get("props", {})]
+    assert [(row["props"]["data-ok"], row["props"]["data-html"]) for row in pop_rows] == [("1", "0"), ("0", "1")]
+    assert pop_rows[1]["content"][1]["text"] == unsafe_detail
+    assert "没有符合条件的记录" in texts
+
+
+def test_dashboard_metrics_use_two_text_nodes_and_limit_history(monkeypatch) -> None:
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls):
+            return cls(2026, 12, 4, 11, 0)
+
+    monkeypatch.setattr(dashboard, "datetime", FixedDateTime)
+    history = [
+        {
+            **_record(f"记录 {index}"), "time": "2026-12-04 10:00:00",
+            "mode": "左图右文" if index % 2 else "纯文本",
+        }
+        for index in range(31)
+    ]
+    plugin = _stateful_plugin(history)
+    plugin.store["stats"] = {"success": 32, "failed": 8, "last_time": history[0]["time"]}
+    plugin.init_plugin({"render_mode": "text"})
+    _, _, (_, card, popover) = plugin.get_dashboard()
+    metrics = [node["content"] for node in _dashboard_nodes([card])
+               if "meow-kpi" in node.get("props", {}).get("class", "").split()]
+    assert all(len(pair) == 2 and all("text" in node and "content" not in node for node in pair) for pair in metrics)
+    assert [[node["text"] for node in pair] for pair in metrics] == [
+        ["今日 / 累计", "30+ / 40"], ["送达率", "80.0% (8败)"], ["当前版式", "始终纯文本"], ["图文占比", "50%"],
+    ]
+    assert any(node.get("text") == "始终纯文本" for node in _dashboard_nodes([popover]))
+    feed_titles = [node["text"] for node in _dashboard_nodes([card])
+                   if node.get("props", {}).get("class") == "meow-item-title"]
+    pop_titles = [node["text"] for node in _dashboard_nodes([popover])
+                  if node.get("props", {}).get("class") == "meow-item-title"]
+    assert feed_titles == [f"记录 {index}" for index in range(15)]
+    assert pop_titles == [f"记录 {index}" for index in range(30)]
+
+
+def test_widget_uses_real_recent_notices_and_shared_metrics() -> None:
+    history = [
+        _record("「星际穿越」已入库"),
+        {**_record("「沙丘」下载失败"), "category": "下载通知", "ok": False, "detail": "接口返回限制"},
+        _record("「流浪地球」订阅成功"),
+        {**_record("剧集目录整理完成"), "mode": "纯文本"},
+        _record("更早的通知"),
+    ]
+    plugin = _stateful_plugin(history)
+    plugin.store["stats"] = {"success": 4, "failed": 1, "last_time": history[0]["time"]}
+    assert plugin.get_widgets() == []
+    assert plugin.get_widget_data() is None
+    plugin.init_plugin({"enabled": True, "nickname": "绑定的昵称"})
+    entry, = plugin.get_widgets()
+    assert entry["key"] == plugin.get_dashboard_meta()[0]["key"] == "overview"
+    assert entry["kind"] == "metrics"
+    assert plugin.get_widget_data("unknown") is None
+
+    widget = plugin.get_widget_data("overview")
+    assert widget["kind"] == "metrics"
+    assert plugin.get_widget_data("") == widget
+    _, attrs, (_, card, _) = plugin.get_dashboard()
+    assert widget["title"] == attrs["title"]
+    assert widget["subtitle"] == attrs["subtitle"]
+    widget_metrics = [(metric["label"], metric["value"]) for metric in widget["metrics"]]
+    assert widget_metrics == [
+        tuple(child["text"] for child in node["content"]) for node in _dashboard_nodes([card])
+        if "meow-kpi" in node.get("props", {}).get("class", "").split()
+    ]
+    assert widget["metrics"][1]["tone"] == "warning"
+    assert [item["title"] for item in widget["items"]] == [item["title"] for item in history[:4]]
+    assert widget["items"][1] == {
+        "id": "notice-1", "title": "「沙丘」下载失败", "subtitle": "下载通知", "trailing": "失败",
+    }
+    assert all("detail" not in item for item in widget["items"])
+    plugin.store["history"] = []
+    assert plugin.get_widget_data()["items"] == []
+
+
+def test_dashboard_popover_targets_and_filters_survive_refresh_and_isolate_instances() -> None:
+    plugin = _stateful_plugin([_record("图文推送")])
+    clone = _stateful_plugin([_record("分身推送")])
+
+    def render(instance: MeoWMsg) -> tuple[set[str], str]:
+        _, _, elements = instance.get_dashboard()
+        nodes = list(_dashboard_nodes(elements))
+        popover = elements[-1]["props"]
+        assert popover["popover"] == "auto" and popover["role"] == "dialog"
+        props = [node.get("props", {}) for node in nodes]
+        render_ids = {attributes["id"] for attributes in props if "id" in attributes}
+        assert popover["aria-labelledby"] in render_ids
+        targets = [(attrs["popovertarget"], attrs["popovertargetaction"]) for attrs in props if "popovertarget" in attrs]
+        assert targets == [(popover["id"], "show"), (popover["id"], "hide"), (popover["id"], "hide")]
+        dismiss, = (node for node in nodes if "meow-pop-dismiss" in node.get("props", {}).get("class", "").split())
+        assert dismiss["component"] == "button"
+        assert dismiss["props"]["tabindex"] == -1
+        radios = [node["props"] for node in nodes if node["component"] == "input"]
+        assert [radio["value"] for radio in radios if radio["checked"]] == ["all"]
+        group, = {radio["name"] for radio in radios}
+        assert {node["props"]["for"] for node in nodes if node["component"] == "label"} == {
+            radio["id"] for radio in radios
+        }
+        return render_ids, group
+
+    ids, group = render(plugin)
+    plugin.store["history"] = []
+    assert render(plugin) == (ids, group)
+    plugin.store["history"] = [_record("下一条推送")]
+    assert render(plugin) == (ids, group)
+    clone_ids, clone_group = render(clone)
+    assert ids.isdisjoint(clone_ids)
+    assert clone_group != group
+
+
+@pytest.mark.parametrize(("stamp", "expected"), [
+    ("2026-12-04 11:59:01", "刚刚"),
+    ("2026-12-04 12:00:59", "刚刚"),
+    ("2026-12-04 12:01:00", "12-04 12:01"),
+    ("2026-12-04 11:59:00", "1分钟前"),
+    ("2026-12-04 10:00:00", "2小时前"),
+    ("2026-12-03 09:00:00", "昨天 09:00"),
+    ("2026-12-02 09:00:00", "12-02 09:00"),
+    ("2025-12-02 09:00:00", "2025-12-02"),
+    ("旧记录时间", "旧记录时间"),
+])
+def test_dashboard_relative_time(stamp: str, expected: str) -> None:
+    assert dashboard._relative_time(stamp, datetime(2026, 12, 4, 12)) == expected
 
 
 def test_extensions_disabled_while_not_ready() -> None:
