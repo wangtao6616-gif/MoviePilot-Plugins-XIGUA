@@ -32,7 +32,7 @@ def test_plugin_metadata() -> None:
     """插件元数据应与市场索引保持一致。"""
     plugin = _make_plugin()
     assert plugin.plugin_name == "MeoW消息通知"
-    assert plugin.plugin_version == "2.9.1"
+    assert plugin.plugin_version == "2.9.2"
     assert plugin.plugin_author == "XIGUA"
     assert plugin.author_url == "https://github.com/wangtao6616-gif"
     assert plugin.plugin_icon == "MeoW_A.png"
@@ -696,7 +696,8 @@ def test_delivery_uses_saved_font_on_full_and_mini_retry(monkeypatch, layout, ra
     def post(url, notice, *, tier):
         assert notice.layout == layout
         payload, params = notice.payload(tier=tier)
-        assert "font:5vw/" in payload["msg"]  # 300 px × 5% = 15 px
+        assert "font-size:min(1vw,3px)" in payload["msg"]
+        assert "font:5rem/" in payload["msg"]  # 校准宽度 300 px 时，5 rem = 15 px
         assert params == {"msgType": "html", "htmlHeight": 240}
         tiers.append(tier)
         return (413, False, "过长") if tier == "full" else (200, True, "OK")
@@ -719,12 +720,12 @@ def test_portrait_aligns_short_copy_and_flows_long_copy(monkeypatch) -> None:
     assert short and five_lines and regular and large
 
     assert "align-items:center" in short.html
-    poster_height = re.search(r"\.p\{width:[\d.]+vw;height:([\d.]+)vw", five_lines.html)
+    poster_height = re.search(r"\.p\{width:[\d.]+rem;height:([\d.]+)rem", five_lines.html)
     assert float(poster_height[1]) * 260 / 100 == pytest.approx(5 * 11 * 1.45, abs=0.1)
     assert "float:left" in regular.html and "overflow-wrap:anywhere" in regular.html
     assert long_url in regular.html and details in regular.html
     for notice in (short, regular, large):
-        width, height = re.search(r"\.p\{width:([\d.]+)vw;height:([\d.]+)vw", notice.html).groups()
+        width, height = re.search(r"\.p\{width:([\d.]+)rem;height:([\d.]+)rem", notice.html).groups()
         assert float(width) / float(height) == pytest.approx(2 / 3, abs=0.001)
     assert short.html_height < regular.html_height < large.html_height
     assert regular.mini_height < large.mini_height
@@ -738,10 +739,50 @@ def test_font_for_text_without_poster() -> None:
     large = build_notice(data, "签到", render_mode="html", body_font_size=20, card_width=200)
     native = build_notice(data, "签到", body_font_size=20)
     assert small and large and native
-    assert "font:4.5vw/" in small.html and "font:10vw/" in large.html
+    assert "font:4.5rem/" in small.html and "font:10rem/" in large.html
     assert small.html_height < large.html_height
     payload, params = native.payload()
     assert params == {} and payload["msg"] == data["text"].strip()
+
+
+def test_short_dual_image_reserves_height_for_the_main_view(monkeypatch) -> None:
+    """短通知的主图和切换按钮决定高度，副图适配已分配的空间。"""
+    monkeypatch.setattr(
+        "app.plugins.meowmsg.notice.probe_image_ratio",
+        lambda url, *, hint="": 16 / 9 if hint == "backdrop" else 2 / 3,
+    )
+    data = {
+        "title": "电视剧已入库",
+        "text": "电视剧 · 综艺 · 9.0分\n2160p · 2个文件 · 484.0B",
+        "poster": "https://example.com/p.jpg",
+    }
+    first = build_notice(data, "入库")
+    dual_data = {**data, "backdrop": "https://example.com/b.jpg"}
+    dual = build_notice(dual_data, "入库")
+    wide = build_notice(dual_data, "入库", card_width=320)
+    assert first and dual and wide
+    assert dual.layout == "portrait"
+    assert dual.html_height == 111
+    assert dual.html_height - first.html_height == 31
+    assert "切换配图" in dual.html and "↩ 返回" in dual.html
+    assert "max-height:calc(100vh - 14rem);object-fit:contain" in dual.html
+    assert "font-size:min(1vw,2.6px)" in dual.html
+    assert "font-size:min(1vw,3.2px)" in wide.html
+    assert wide.html_height > dual.html_height
+
+
+def test_card_height_accounts_for_wrapped_action_labels() -> None:
+    """能排在同一行的短按钮共享高度，长按钮换行后会留出空间。"""
+    def build(labels: list[str]) -> Notice:
+        buttons = [{"text": label, "url": f"https://example.com/{i}"} for i, label in enumerate(labels)]
+        notice = build_notice({"text": "任务已完成", "buttons": [buttons]}, "工作流")
+        assert notice
+        return notice
+
+    single = build(["详情"])
+    three_short = build(["详情", "播放", "目录"])
+    wrapped = build(["查看全部历史通知与执行结果", "查看完整任务配置和媒体目录"])
+    assert single.html_height == three_short.html_height < wrapped.html_height
 
 
 def test_dual_image_with_chinese_copy_keeps_switch_and_escapes_preview(monkeypatch) -> None:
