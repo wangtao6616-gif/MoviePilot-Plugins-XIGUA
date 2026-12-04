@@ -4,6 +4,14 @@ MoviePilot V3 通知插件：把宿主的通知、媒体海报与工作流消息
 
 作者：[XIGUA](https://github.com/wangtao6616-gif)
 
+## 仓库地址变更（v2.8.1）
+
+MeoW 后续版本通过 `MoviePilot-Plugins-XIGUA` 发布。如果 MoviePilot 的插件市场仓库列表里还有 `wangtao6616-gif/MoviePilot-Plugins-MeoW`，请将这一项替换为下方地址，保存后刷新市场。已使用新地址的用户可直接更新。
+
+```text
+https://github.com/wangtao6616-gif/MoviePilot-Plugins-XIGUA
+```
+
 ## 安装
 
 - 插件市场：在 MoviePilot 插件市场搜索「MeoW消息通知」安装。

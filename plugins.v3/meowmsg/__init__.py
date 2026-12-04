@@ -34,6 +34,7 @@ from .notice import (
 
 
 DEFAULT_SERVER = "https://api.chuckfang.com"
+PLUGIN_REPO_URL = "https://github.com/wangtao6616-gif/MoviePilot-Plugins-XIGUA"
 HISTORY_LIMIT = 30
 # 清空确认有效期（秒）：第一步点「清空记录」后需在该时间内再次确认，确认即永久删除
 HISTORY_CONFIRM_TTL_SECONDS = 60
@@ -88,7 +89,7 @@ class MeoWMsg(_PluginBase):
     plugin_name = "MeoW消息通知"
     plugin_desc = "适配 MoviePilot V3：实探海报比例智能双布局、锁屏净化、原位切图、详情历史与智能体联动。"
     plugin_icon = "MeoW_A.png"
-    plugin_version = "2.8.0"
+    plugin_version = "2.8.1"
     plugin_author = "XIGUA"
     author_url = "https://github.com/wangtao6616-gif"
     plugin_config_prefix = "meowmsg_"
@@ -773,6 +774,26 @@ class MeoWMsg(_PluginBase):
             )
 
         return [
+            {
+                "component": "VAlert",
+                "props": {"type": "info", "variant": "tonal", "class": "mb-4", "title": "MeoW 插件仓库已更名"},
+                "content": [
+                    {
+                        "component": "span",
+                        "text": "如果插件市场里还保存着 MoviePilot-Plugins-MeoW，请把这一项替换为下方地址，保存后刷新市场。",
+                    },
+                    {
+                        "component": "a",
+                        "props": {
+                            "href": PLUGIN_REPO_URL,
+                            "target": "_blank",
+                            "rel": "noopener noreferrer",
+                            "style": "display:block;overflow-wrap:anywhere",
+                        },
+                        "text": PLUGIN_REPO_URL,
+                    },
+                ],
+            },
             {"component": "VRow", "content": card_cols},
             {
                 "component": "VRow",
