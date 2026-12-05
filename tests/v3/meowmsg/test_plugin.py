@@ -1,21 +1,27 @@
 """MeoW 消息通知插件测试。"""
 
+import asyncio
 import json
 import re
 import time
 from collections.abc import Iterator
 from datetime import datetime
 from typing import Any
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
-from app.plugins.meowmsg import MeoWMsg, dashboard, endpoint, message_type
+from app.plugins.meowmsg import MeoWMsg, MeoWSendRequest, dashboard, endpoint, message_type
 from app.plugins.meowmsg.notice import (
     Notice,
     build_notice,
     parse_image_dimensions,
 )
-from app.schemas.types import MessageType
+from app.schemas.message import Message
+from app.schemas.types import EventType, MessageType
+from app.schemas.workflow import ActionContext
+from app.sdk.events import Event
+from app.sdk.plugin import PluginChain
 
 
 def _make_plugin() -> MeoWMsg:
@@ -32,7 +38,7 @@ def test_plugin_metadata() -> None:
     """插件元数据应与市场索引保持一致。"""
     plugin = _make_plugin()
     assert plugin.plugin_name == "MeoW消息通知"
-    assert plugin.plugin_version == "2.9.3"
+    assert plugin.plugin_version == "2.10.0"
     assert plugin.plugin_author == "XIGUA"
     assert plugin.author_url == "https://github.com/wangtao6616-gif"
     assert plugin.plugin_icon == "MeoW_A.png"
@@ -456,7 +462,7 @@ def test_dashboard_history_marks_card_formats_and_escapes_dynamic_text() -> None
     assert details["content"][0]["component"] == "summary"
     assert "dashboard-grid-no-drag" in details["content"][0]["props"]["class"]
     assert details["content"][1]["text"] == unsafe_detail
-    assert details["content"][1]["content"][0]["text"] == f"{failed['time']} · 左图右文 (240vp)"
+    assert details["content"][1]["content"][0]["text"] == f"{failed['time']} · 左图右文 (240px)"
     controls = [node["content"] for node in _dashboard_nodes([card])
                 if node.get("props", {}).get("class") == "meow-item-status"]
     assert [[child["component"] for child in status] for status in controls] == [["span"], ["span", "VIcon"]]
@@ -491,7 +497,7 @@ def test_dashboard_metrics_use_two_text_nodes_and_limit_history(monkeypatch) -> 
                if "meow-kpi" in node.get("props", {}).get("class", "").split()]
     assert all(len(pair) == 2 and all("text" in node and "content" not in node for node in pair) for pair in metrics)
     assert [[node["text"] for node in pair] for pair in metrics] == [
-        ["今日 / 累计", "30+ / 40"], ["送达率", "80.0% (8败)"], ["当前版式", "始终纯文本"], ["图文占比", "50%"],
+        ["今日 / 累计", "30+ / 40"], ["受理率", "80.0% (8败)"], ["当前版式", "始终纯文本"], ["图文占比", "50%"],
     ]
     assert any(node.get("text") == "始终纯文本" for node in _dashboard_nodes([popover]))
     feed_titles = [node["text"] for node in _dashboard_nodes([card])
@@ -703,7 +709,7 @@ def test_delivery_uses_saved_font_on_full_and_mini_retry(monkeypatch, layout, ra
         return (413, False, "过长") if tier == "full" else (200, True, "OK")
 
     monkeypatch.setattr(plugin, "_post", post)
-    assert plugin._deliver({"text": "整理完成", "poster": "https://example.com/poster.jpg"}, "入库")
+    assert plugin._deliver({"text": "整理完成", "poster": "https://example.com/poster.jpg"}, "入库").success
     assert tiers == ["full", "mini_html"]
 
 
@@ -839,8 +845,6 @@ def test_parse_image_dimensions() -> None:
 
 def test_post_reports_business_status() -> None:
     """业务码与 data 同时为 200/True 时才算发送成功。"""
-    from unittest.mock import MagicMock, patch
-
     notice = Notice(title="t", text="x", html="", html_height=0, url="", category="")
 
     with patch("app.plugins.meowmsg.RequestUtils") as mock_request:
@@ -859,3 +863,238 @@ def test_post_reports_business_status() -> None:
         assert code == 404
         assert ok is False
         assert "昵称" in detail
+
+
+def test_event_filters_untyped_and_private_notices(monkeypatch) -> None:
+    plugin = _make_plugin()
+    config = {"enabled": True, "nickname": "nick", "msgtypes": ["Download"]}
+    plugin.init_plugin(config)
+    deliver = Mock()
+    monkeypatch.setattr(plugin, "_deliver", deliver)
+
+    def send(data):
+        plugin.send(Event(EventType.NoticeMessage, data))
+
+    send({"title": "无类型"})
+    send({"message": Message(title="定向", userid=0, mtype=MessageType.Download)})
+    deliver.assert_not_called()
+    send({"title": "已下载", "type": MessageType.Download})
+    assert deliver.call_args.args[1] == MessageType.Download.value
+
+    plugin.init_plugin({**config, "include_directed": True, "msgtypes": ["其它"]})
+    deliver.reset_mock()
+    send({"title": "私聊", "private_delivery": True})
+    send({"message": Message(title="私聊", private_delivery=True)})
+    send({"title": "其它类型", "type": MessageType.Download})
+    deliver.assert_not_called()
+    send({"message": Message(title="无类型", userid=7)})
+    assert deliver.call_args.args[1] == "其它"
+
+
+def test_clear_confirmation_does_not_erase_new_notifications_at_limit() -> None:
+    plugin = _stateful_plugin([_record(str(i)) for i in range(30)])
+    assert plugin.api_clear_history().success
+    notice = build_notice({"title": "新通知"}, "插件")
+    plugin._record_delivery(notice, True, "OK")
+    result = plugin.api_confirm_clear_history()
+    assert not result.success and "新推送" in result.message
+    data = plugin.api_history().data
+    assert len(data["history"]) == 30 and data["history"][0]["title"] == "新通知"
+    assert data["stats"]["success"] == 1
+    assert plugin.api_clear_history().success and plugin.api_confirm_clear_history().success
+
+
+def test_day_count_survives_truncation_reload_and_midnight(monkeypatch) -> None:
+    class Clock(datetime):
+        day_number = 5
+
+        @classmethod
+        def now(cls):
+            return cls(2026, 12, cls.day_number, 10, 0)
+
+    monkeypatch.setattr("app.plugins.meowmsg.datetime", Clock)
+    monkeypatch.setattr(dashboard, "datetime", Clock)
+    plugin = _stateful_plugin([_record(str(i)) for i in range(30)])
+    for item in plugin.store["history"]:
+        item["time"] = "2026-12-05 10:00:00"
+    plugin.store["stats"] = {"success": 39, "failed": 1, "last_time": "2026-12-05 10:00:00"}
+    config = {"enabled": True, "nickname": "nick"}
+    plugin.init_plugin(config)
+    notice = build_notice({"title": "新通知"}, "插件")
+
+    def metric():
+        return plugin.get_widget_data()["metrics"][0]["value"]
+
+    assert metric() == "30+ / 40"
+    plugin._record_delivery(notice, True, "OK")
+    assert metric() == "31+ / 41"
+    Clock.day_number += 1
+    assert metric() == "0 / 41"
+    for _ in range(35):
+        plugin._record_delivery(notice, True, "OK")
+    plugin.init_plugin(config)
+    assert metric() == "35 / 76"
+    assert plugin.get_widget_data()["items"][0]["trailing"] == "已受理"
+    assert len(plugin.api_history().data["history"]) == 30
+    assert plugin.api_clear_history().success and plugin.api_confirm_clear_history().success
+    assert metric() == "0 / 0"
+
+
+def test_malformed_legacy_history_does_not_break_plugin_page() -> None:
+    plugin = _stateful_plugin([_record("下载")])
+    plugin.store["history"].insert(0, None)
+    plugin.store["stats"] = {"success": "1", "failed": "invalid", "last_time": None}
+    assert plugin.api_history().data["stats"] == {"success": 1, "failed": 0, "last_time": "-"}
+    assert "下载" in json.dumps(plugin.get_page(), ensure_ascii=False)
+
+
+def test_workflow_uses_images_from_one_movie_only(monkeypatch) -> None:
+    plugin = _stateful_plugin()
+    plugin.init_plugin({"enabled": True, "nickname": "nick"})
+    ctx = ActionContext(medias=[
+        {"poster_path": "https://example.com/first.jpg"},
+        {"backdrop_path": "https://example.com/second.jpg"},
+    ])
+    monkeypatch.setattr("app.plugins.meowmsg.notice.probe_image_ratio", lambda *args, **kwargs: 2 / 3)
+    post = Mock(return_value=(429, False, "限流"))
+    monkeypatch.setattr(plugin, "_post", post)
+    ok, same_ctx = plugin.send_workflow(ctx, text="整理任务完成")
+    assert not ok and same_ctx is ctx and post.call_count == 1
+    card = post.call_args.args[1].html
+    assert "first.jpg" in card and "second.jpg" not in card
+
+
+def test_agent_returns_reason_and_respects_disabling_after_registration(monkeypatch) -> None:
+    plugin = _stateful_plugin()
+    plugin.init_plugin({"enabled": True, "nickname": "nick"})
+    tool_cls, = plugin.get_agent_tools()
+    tool = tool_cls(session_id="session", user_id="test")
+    post = Mock(return_value=(429, False, "已触发发送频率限制（业务码 429）"))
+    monkeypatch.setattr(plugin, "_post", post)
+    assert "429" in asyncio.run(tool.run(title="提醒", text="收到消息"))
+    plugin.init_plugin({"enabled": False, "nickname": "nick"})
+    assert "未启用" in asyncio.run(tool.run(title="提醒", text="收到消息"))
+    post.assert_called_once()
+
+
+@pytest.mark.parametrize(("http", "result", "hint", "trailing"), [
+    (200, {"status": 200, "data": False, "msg": "敏感回显"}, "接收设备", "失败"),
+    (200, {"status": 429, "data": False, "msg": "敏感回显"}, "业务码 429", "失败"),
+    (429, None, "HTTP 429", "失败"),
+    (500, {"status": 200, "data": True}, "HTTP 500", "未确认"),
+    (200, {"status": 500, "data": False}, "业务码 500", "未确认"),
+    (200, {"status": 200, "data": "true"}, "格式异常", "未确认"),
+    (200, {"status": 413, "data": True}, "格式异常", "未确认"),
+    (200, ["敏感回显"], "格式异常", "未确认"),
+    (200, ValueError("敏感回显"), "格式异常", "未确认"),
+    (None, TimeoutError("敏感回显"), "超时", "未确认"),
+    (None, None, "无响应", "未确认"),
+])
+def test_api_reports_failures_without_retry_or_leaking_response(http, result, hint, trailing) -> None:
+    plugin = _stateful_plugin()
+    plugin.init_plugin({"enabled": True, "nickname": "secret-nickname"})
+    with patch("app.plugins.meowmsg.RequestUtils") as req:
+        post = req.return_value.post_res
+        if http:
+            post.return_value.status_code = http
+            if isinstance(result, Exception):
+                post.return_value.json.side_effect = result
+            else:
+                post.return_value.json.return_value = result
+        else:
+            post.return_value = None
+            post.side_effect = result
+        response = plugin.api_send(MeoWSendRequest(title="下载", text="通知正文"))
+        post.assert_called_once()
+    assert not response.success and hint in response.message
+    data = plugin.api_history().data
+    assert data["stats"]["failed"] == 1
+    assert hint in data["history"][0]["detail"]
+    assert data["history"][0]["uncertain"] is (trailing == "未确认")
+    assert plugin.get_widget_data()["items"][0]["trailing"] == trailing
+    for secret in ("敏感回显", "secret-nickname", "通知正文"):
+        assert secret not in response.message + str(data)
+
+
+@pytest.mark.parametrize("last_tier", ["mini_html", "compact"])
+def test_413_records_the_final_format_and_height_once(monkeypatch, last_tier) -> None:
+    plugin = _stateful_plugin()
+    plugin.init_plugin({"enabled": True, "nickname": "nick"})
+    monkeypatch.setattr("app.plugins.meowmsg.notice.probe_image_ratio", lambda *args, **kwargs: 2 / 3)
+    too_large = Mock(status_code=200)
+    too_large.json.return_value = {"status": 413, "data": False}
+    success = Mock(status_code=200)
+    success.json.return_value = {"status": 200, "data": True}
+    with patch("app.plugins.meowmsg.RequestUtils") as req:
+        post = req.return_value.post_res
+        post.side_effect = [too_large, success] if last_tier == "mini_html" else [
+            too_large, Mock(status_code=413), success,
+        ]
+        result = plugin.api_send(MeoWSendRequest(
+            text="整理完成，已入库。" * 30, poster="https://example.com/cover.png",
+            category="资源下载\n分类超长文本示例",
+        ))
+        assert result.success and "受理" in result.message
+    data = plugin.api_history().data
+    item, = data["history"]
+    assert data["stats"]["success"] == 1 and data["stats"]["failed"] == 0
+    final = post.call_args.kwargs
+    assert final["allow_redirects"] is False
+    assert item["category"] == final["json"]["category"] == "资源下载分类超长文本"
+    if last_tier == "mini_html":
+        assert post.call_count == 2 and "极简保图" in item["mode"]
+        assert item["height"] == final["params"]["htmlHeight"] < post.call_args_list[0].kwargs["params"]["htmlHeight"]
+    else:
+        assert post.call_count == 3 and item["mode"] == "摘要纯文本"
+        assert item["height"] == 0 and final["params"] == {}
+
+
+def test_plain_summary_keeps_working_link_and_records_sent_title() -> None:
+    plugin = _stateful_plugin()
+    plugin.init_plugin({"enabled": True, "nickname": "nick"})
+    link = "https://example.com/task?signature=" + "a" * 500
+    with patch("app.plugins.meowmsg.RequestUtils") as req:
+        post = req.return_value.post_res
+        post.return_value.status_code = 200
+        post.return_value.json.return_value = {"status": 200, "data": True}
+        result = plugin.api_send(MeoWSendRequest(title="签到🎉" * 200, text="成功" * 2200, link=link))
+        post.assert_called_once()
+    assert result.success and "纯文本摘要" in result.message
+    payload = post.call_args.kwargs["json"]
+    assert payload["url"] == link and len(payload["msg"]) > 1000
+    item, = plugin.api_history().data["history"]
+    assert item["title"] == payload["title"] and item["title"].endswith("…")
+    assert item["mode"] == "摘要纯文本" and item["height"] == 0
+
+
+def test_accepted_send_stays_successful_if_history_save_fails(monkeypatch) -> None:
+    plugin = _stateful_plugin()
+    plugin.init_plugin({"enabled": True, "nickname": "nick"})
+    post = Mock(return_value=(200, True, "OK"))
+    monkeypatch.setattr(plugin, "_post", post)
+    monkeypatch.setattr(plugin, "save_data", Mock(side_effect=RuntimeError("敏感细节")))
+    result = plugin.api_send(MeoWSendRequest(text="已完成"))
+    assert result.success and "记录保存失败" in result.message and "敏感细节" not in result.message
+    post.assert_called_once()
+
+
+def test_real_plugin_storage_persists_across_instances(monkeypatch) -> None:
+    """使用宿主测试引导创建的 SQLite 库验证事件、历史读写和确认清理。"""
+    # 隔离环境不启动宿主的业务链，通知监听和插件存储不依赖这条链。
+    monkeypatch.setattr(PluginChain, "__init__", lambda self: None)
+    plugin = MeoWMsg()
+    config = {"enabled": True, "nickname": "test"}
+    plugin.init_plugin(config)
+    monkeypatch.setattr(plugin, "_post", Mock(return_value=(200, True, "OK")))
+    plugin.send(Event(EventType.NoticeMessage, {"title": "下载成功", "type": MessageType.Download}))
+    plugin.stop_service()
+
+    reloaded = MeoWMsg()
+    reloaded.init_plugin(config)
+    data = reloaded.api_history().data
+    assert data["stats"]["success"] == 1 and data["history"][0]["title"] == "下载成功"
+    assert reloaded.get_widget_data()["metrics"][0]["value"] == "1 / 1"
+    assert reloaded.api_clear_history().success and reloaded.api_confirm_clear_history().success
+    assert reloaded.api_history().data["history"] == []
+    assert reloaded.get_widget_data()["metrics"][0]["value"] == "0 / 0"
+    reloaded.stop_service()

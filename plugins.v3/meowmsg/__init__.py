@@ -20,7 +20,7 @@ from app.sdk.logging import logger
 from app.sdk.network import RequestUtils
 from app.sdk.plugin import _PluginBase
 
-from .dashboard import build_overview_dashboard, build_overview_metrics
+from .dashboard import build_overview_dashboard, build_overview_metrics, day_count, status_label
 from .notice import (
     DEFAULT_BODY_FONT_SIZE,
     DEFAULT_CARD_WIDTH,
@@ -93,9 +93,9 @@ class MeoWMsg(_PluginBase):
     """将 MoviePilot V3 通知、工作流与 AI 智能体消息推送到 MeoW。"""
 
     plugin_name = "MeoW消息通知"
-    plugin_desc = "适配 MoviePilot V3：实探海报比例智能双布局、锁屏净化、原位切图、详情历史与智能体联动。"
+    plugin_desc = "将 MoviePilot V3 通知推送到 MeoW，支持海报自适应排版、双图切换、推送统计、工作流和智能体。"
     plugin_icon = "MeoW_A.png"
-    plugin_version = "2.9.3"
+    plugin_version = "2.10.0"
     plugin_author = "XIGUA"
     author_url = "https://github.com/wangtao6616-gif"
     plugin_config_prefix = "meowmsg_"
@@ -309,6 +309,8 @@ class MeoWMsg(_PluginBase):
                                         "props": {
                                             "model": "msgtypes",
                                             "label": "接收的通知类型（留空接收全部）",
+                                            "hint": "未标明类型的通知按「其它」筛选",
+                                            "persistent-hint": True,
                                             "multiple": True,
                                             "chips": True,
                                             "closable-chips": True,
@@ -512,15 +514,21 @@ class MeoWMsg(_PluginBase):
         stats = self.get_data("stats")
         if not isinstance(stats, dict):
             return EMPTY_STATS.copy()
-        return {
-            "success": int(stats.get("success") or 0),
-            "failed": int(stats.get("failed") or 0),
-            "last_time": str(stats.get("last_time") or "-"),
-        }
+        result = {**EMPTY_STATS, "last_time": clean(stats.get("last_time")) or "-"}
+        for key in ("success", "failed", "day_count"):
+            try:
+                result[key] = max(0, int(stats[key]))
+            except (KeyError, ValueError, TypeError, OverflowError):
+                continue
+        if stats.get("day_partial"):
+            result["day_partial"] = True
+        return result
 
     def _load_history(self) -> list[dict[str, Any]]:
         history = self.get_data("history")
-        return history if isinstance(history, list) else []
+        if not isinstance(history, list):
+            return []
+        return [item for item in history[:HISTORY_LIMIT] if isinstance(item, dict)]
 
     def _load_confirm(self) -> Optional[dict[str, Any]]:
         """读取等待二次确认的清空请求；过期的请求会被立即清理。"""
@@ -531,31 +539,42 @@ class MeoWMsg(_PluginBase):
             created = float(pending.get("ts") or 0)
         except (TypeError, ValueError):
             created = 0
-        if not created or datetime.now().timestamp() - created > HISTORY_CONFIRM_TTL_SECONDS:
+        if not 0 <= datetime.now().timestamp() - created <= HISTORY_CONFIRM_TTL_SECONDS:
             self.del_data(HISTORY_CONFIRM_KEY)
             return None
         try:
             count = int(pending.get("count") or 0)
         except (TypeError, ValueError):
             count = 0
-        return {"count": count}
+        return {"count": count, "total": pending.get("total")}
 
-    def _record_delivery(self, notice: Notice, ok: bool, detail: str, *, compact: bool = False) -> None:
+    def _record_delivery(
+        self, notice: Notice, ok: bool, detail: str, *, tier: str = "full", uncertain: bool = False,
+    ) -> None:
+        mode, height = notice.mode_label, notice.html_height
+        if tier == "mini_html":
+            mode, height = f"极简保图 · {mode}", notice.mini_height
+        elif tier in ("summary", "compact"):
+            mode, height = "摘要纯文本", 0
         with self._history_lock:
             now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             stats = self._load_stats()
+            history = self._load_history()
+            count, partial = day_count(stats, history, now[:10], HISTORY_LIMIT)
+            stats["day_count"] = count + 1
+            stats["day_partial"] = partial
             stats["success" if ok else "failed"] += 1
             stats["last_time"] = now
             self.save_data("stats", stats)
 
-            history = self._load_history()
             record = {
                 "time": now,
                 "category": notice.category or "其它",
-                "title": notice.title or "MoviePilot",
-                "mode": "摘要纯文本" if compact else notice.mode_label,
-                "height": notice.html_height if (notice.html and not compact) else 0,
+                "title": notice.title_for(tier),
+                "mode": mode,
+                "height": height,
                 "ok": ok,
+                "uncertain": uncertain,
                 "detail": detail,
             }
             self.save_data("history", [record, *history[:HISTORY_LIMIT - 1]])
@@ -695,7 +714,7 @@ class MeoWMsg(_PluginBase):
                     {
                         "component": "span",
                         "props": {"class": "text-caption text-medium-emphasis"},
-                        "text": f"共 {len(history)} 条，最多保留 {HISTORY_LIMIT} 条",
+                        "text": f"共 {len(history)} 条，最多保留 {HISTORY_LIMIT} 条。成功按 MeoW 受理统计，未确认计入失败。",
                     },
                     {"component": "div", "props": {"class": "d-flex ga-2"}, "content": buttons},
                 ],
@@ -707,7 +726,7 @@ class MeoWMsg(_PluginBase):
                 ok = bool(item.get("ok"))
                 mode_text = item.get("mode") or "-"
                 if item.get("height"):
-                    mode_text = f"{mode_text} ({item['height']}vp)"
+                    mode_text = f"{mode_text} ({item['height']}px)"
                 rows.append(
                     {
                         "component": "tr",
@@ -736,7 +755,7 @@ class MeoWMsg(_PluginBase):
                                             "color": "success" if ok else "error",
                                             "variant": "flat",
                                         },
-                                        "text": "已送达" if ok else (item.get("detail") or "失败"),
+                                        "text": "已受理" if ok else (item.get("detail") or "失败"),
                                     }
                                 ],
                             },
@@ -832,12 +851,6 @@ class MeoWMsg(_PluginBase):
     # ------------------------------------------------------------------
     # V3 仪表板 & 移动端小组件
     # ------------------------------------------------------------------
-    def _load_overview(self) -> tuple[dict[str, Any], list[Mapping[str, Any]]]:
-        """在持有历史锁时读取推送概览。"""
-        stats = self._load_stats()
-        history = [item for item in self._load_history() if isinstance(item, Mapping)][:HISTORY_LIMIT]
-        return stats, history
-
     def get_dashboard_meta(self) -> list[dict[str, str]]:
         if not self.get_state():
             return []
@@ -854,7 +867,7 @@ class MeoWMsg(_PluginBase):
         if key not in ("", OVERVIEW_KEY):
             return None
         with self._history_lock:
-            stats, history = self._load_overview()
+            stats, history = self._load_stats(), self._load_history()
             if self._dashboard_pop_id is None:
                 self._dashboard_pop_id = f"meow-pop-{uuid4().hex}"
             pop_id = self._dashboard_pop_id
@@ -900,7 +913,7 @@ class MeoWMsg(_PluginBase):
         if key not in ("", OVERVIEW_KEY) or not self.get_state():
             return None
         with self._history_lock:
-            stats, history = self._load_overview()
+            stats, history = self._load_stats(), self._load_history()
         return {
             "title": OVERVIEW_TITLE,
             "subtitle": f"成功 {stats['success']} · 失败 {stats['failed']}",
@@ -914,7 +927,7 @@ class MeoWMsg(_PluginBase):
                     "id": f"notice-{index}",
                     "title": clean(item.get("title")) or "MoviePilot",
                     "subtitle": clean(item.get("category")) or "其它",
-                    "trailing": "已送达" if item.get("ok") else "失败",
+                    "trailing": status_label(item),
                 }
                 for index, item in enumerate(history[:4])
             ],
@@ -979,7 +992,7 @@ class MeoWMsg(_PluginBase):
                 "layout_mode": self._layout_mode,
                 "card_width": self._card_width,
                 "body_font_size": self._body_font_size,
-                "stats": stats,
+                "stats": {key: stats[key] for key in EMPTY_STATS},
                 "history": history,
             },
         )
@@ -988,12 +1001,13 @@ class MeoWMsg(_PluginBase):
         """第一步：登记待确认的清空请求，等待用户二次确认。"""
         with self._history_lock:
             count = len(self._load_history())
-            if not count and self._load_stats() == EMPTY_STATS:
+            stats = self._load_stats()
+            if not count and stats == EMPTY_STATS:
                 self.del_data(HISTORY_CONFIRM_KEY)
                 return Response(success=True, message="暂无推送记录和统计，无需清理")
             self.save_data(
                 HISTORY_CONFIRM_KEY,
-                {"ts": datetime.now().timestamp(), "count": count},
+                {"ts": datetime.now().timestamp(), "count": count, "total": stats["success"] + stats["failed"]},
             )
         logger.info(f"MeoW 已登记清空请求，等待二次确认：{count} 条")
         action = f"清空 {count} 条记录并重置统计" if count else "重置推送统计"
@@ -1005,8 +1019,13 @@ class MeoWMsg(_PluginBase):
     def api_confirm_clear_history(self) -> Response:
         """第二步：确认后永久删除推送记录并重置统计。"""
         with self._history_lock:
-            if not self._load_confirm():
+            pending = self._load_confirm()
+            if not pending:
                 return Response(success=False, message="确认已失效，请重新点击「清空记录」")
+            stats = self._load_stats()
+            if pending["total"] is not None and pending["total"] != stats["success"] + stats["failed"]:
+                self.del_data(HISTORY_CONFIRM_KEY)
+                return Response(success=False, message="期间有新推送，记录和统计已保留，请刷新详情页后重新清空")
             count = len(self._load_history())
             self.save_data("history", [])
             self.del_data("stats")
@@ -1025,7 +1044,7 @@ class MeoWMsg(_PluginBase):
     def api_send(self, body: MeoWSendRequest) -> Response:
         if not self.get_state():
             return Response(success=False, message="MeoW 插件未启用或未配置有效昵称")
-        ok = self._deliver(
+        return self._deliver(
             {
                 "title": body.title,
                 "text": body.text,
@@ -1037,7 +1056,6 @@ class MeoWMsg(_PluginBase):
             render_mode=body.render_mode or self._render_mode,
             layout_mode=body.layout_mode or self._layout_mode,
         )
-        return Response(success=ok, message="已发送" if ok else "发送失败，请查看插件日志")
 
     # ------------------------------------------------------------------
     # V3 AI 智能体工具扩展
@@ -1058,8 +1076,8 @@ class MeoWMsg(_PluginBase):
 
             name: str = "send_meow_notice"
             description: str = (
-                "通过 MeoW 向用户的手机发送一条图文或纯文本通知。"
-                "当用户要求把搜索结果、订阅状态、整理摘要或提醒推送到手机时调用。"
+                "向插件配置的固定 MeoW 昵称发送通知。此昵称不会随当前会话用户变化。"
+                "用户要求推送到 MeoW 时调用。结果未确认时请先让用户查看 App，避免重复推送。"
             )
             args_schema: Type[BaseModel] = MeoWNoticeInput
 
@@ -1076,12 +1094,14 @@ class MeoWMsg(_PluginBase):
                 category: str = "智能体",
                 **kwargs,
             ) -> str:
-                ok = await asyncio.to_thread(
+                if not plugin.get_state():
+                    return "MeoW 插件未启用或未配置有效昵称"
+                result = await asyncio.to_thread(
                     plugin._deliver,
                     {"title": title, "text": text, "image": image, "link": link},
                     category or "智能体",
                 )
-                return "已成功推送到 MeoW。" if ok else "MeoW 推送失败，请检查插件配置与日志。"
+                return result.message
 
         return [SendMeoWNoticeTool]
 
@@ -1110,9 +1130,11 @@ class MeoWMsg(_PluginBase):
         key, label = message_type(
             inner.get("mtype") or inner.get("type") or outer.get("type") or outer.get("mtype")
         )
-        if key and self._msgtypes and key not in self._msgtypes:
+        if not key:
+            key, label = message_type(MessageType.Other)
+        if self._msgtypes and key not in self._msgtypes:
             return
-        self._deliver(data, label or "其它")
+        self._deliver(data, label)
 
     def _deliver(
         self,
@@ -1121,12 +1143,12 @@ class MeoWMsg(_PluginBase):
         *,
         render_mode: str | None = None,
         layout_mode: str | None = None,
-    ) -> bool:
-        """发送整条通知：若触发 413，优先降级为极简保图卡片，再退化为纯文本摘要。"""
+    ) -> Response:
+        """先选择预计可发送的版本。仅在明确触发 413 时重试，整条通知只记一次。"""
         url = self._endpoint
         if not url:
             logger.warning("MeoW 发送失败，请检查服务器地址和昵称")
-            return False
+            return Response(success=False, message="请检查 MeoW 服务器地址和昵称")
         notice = build_notice(
             data,
             category,
@@ -1139,55 +1161,69 @@ class MeoWMsg(_PluginBase):
             icon_url=self._icon_url,
         )
         if notice is None:
-            return False
-        code, ok, detail = self._post(url, notice, tier="full")
-        compact_used = False
-        if code == 413 and notice.mini_html:
-            logger.info("MeoW 提示通知偏长，降级为极简保图卡片重试")
-            code, ok, detail = self._post(url, notice, tier="mini_html")
-        if code == 413:
-            logger.info("MeoW 仍拒绝超长通知，改发纯文本摘要")
-            compact_used = True
-            _, ok, detail = self._post(url, notice, tier="compact")
-        self._record_delivery(notice, ok, detail, compact=compact_used)
-        return ok
+            return Response(success=False, message="没有可发送的通知内容")
+        for tier in notice.delivery_tiers():
+            code, ok, detail = self._post(url, notice, tier=tier)
+            if code != 413:
+                break
+        message = "MeoW 已受理" if ok else f"MeoW {detail}"
+        if ok and tier != "full":
+            message += "（极简保图）" if tier == "mini_html" else "（纯文本摘要）"
+        try:
+            uncertain = code is None or code == 408 or code >= 500
+            self._record_delivery(notice, ok, detail, tier=tier, uncertain=uncertain)
+        except Exception as error:
+            # 服务端受理后，宿主的存储故障不能变成发送失败，否则调用方可能重复推送。
+            logger.warning(f"MeoW 推送记录保存失败（{type(error).__name__}）")
+            message += "，推送记录保存失败"
+        return Response(success=ok, message=message)
 
     @staticmethod
     def _post(url: str, notice: Notice, *, tier: str = "full") -> tuple[int | None, bool, str]:
-        """同时检查 HTTP、业务状态和 data；异常时不记录昵称、URL 或消息内容。"""
+        """检查 HTTP 和业务结果。只返回可公开的诊断，避免透传服务端回显或请求地址。"""
         payload, params = notice.payload(tier=tier)
         try:
             response = RequestUtils(timeout=10, verify=True, content_type="application/json").post_res(
-                url, json=payload, params=params, allow_redirects=False
+                url, json=payload, params=params, allow_redirects=False, raise_exception=True
             )
             if response is None:
-                logger.warning("MeoW 发送失败，未收到响应")
-                return None, False, "无响应"
-            status = response.status_code
-            if not 200 <= status < 300:
-                logger.warning(f"MeoW 发送失败，HTTP {status}")
-                return status, False, f"HTTP {status}"
-            result = response.json()
-            if not isinstance(result, dict):
-                raise ValueError("response")
-            code = result.get("status")
-            if code == 200 and result.get("data") is True:
-                logger.info("MeoW 通知已发送")
-                return code, True, "OK"
-            hints = {
-                200: "请检查接收设备",
-                400: "请检查通知参数",
-                403: "请检查发送权限",
-                404: "请检查昵称及设备注册",
-                413: "通知内容过长",
-                429: "已触发发送频率限制",
-            }
-            reason = hints.get(code, "服务端未确认成功")
-            logger.warning(f"MeoW 未投递（业务码 {code if isinstance(code, int) else '未知'}），{reason}")
-            return code, False, reason
+                reason = "未确认，服务器无响应，请先查看 MeoW"
+                logger.warning(f"MeoW {reason}")
+                return None, False, reason
+            code = response.status_code
+            source = "HTTP"
+            if 200 <= code < 300:
+                result = response.json()
+                if not isinstance(result, dict) or type(result.get("status")) is not int:
+                    raise ValueError("invalid response")
+                source, code = "业务码", result["status"]
+                if code == 200 and result.get("data") is True:
+                    logger.info("MeoW 已受理通知")
+                    return code, True, "OK"
+                if result.get("data") is not False or not 100 <= code <= 599:
+                    raise ValueError("invalid response")
         except Exception as error:
-            logger.warning(f"MeoW 请求或响应异常（{type(error).__name__}）")
-            return None, False, type(error).__name__
+            problem = "响应格式异常" if isinstance(error, ValueError) else "网络异常"
+            if "Timeout" in type(error).__name__:
+                problem = "请求超时"
+            reason = f"未确认，{problem}，请先查看 MeoW"
+            logger.warning(f"MeoW {reason}（{type(error).__name__}）")
+            return None, False, reason
+        hints = {
+            200: "请检查接收设备",
+            400: "请检查通知参数",
+            401: "请检查鉴权配置",
+            403: "请检查内容或发送权限",
+            404: "请检查昵称及设备注册",
+            413: "通知内容过长",
+            429: "已触发发送频率限制，请稍后再发",
+        }
+        reason = hints.get(code, "请检查服务地址" if 300 <= code < 400 else "服务端拒绝请求")
+        if code >= 500 or code == 408:
+            reason = "未确认，请先查看 MeoW"
+        detail = f"{reason}（{source} {code}）"
+        logger.warning(f"MeoW {detail}")
+        return code, False, detail
 
     # ------------------------------------------------------------------
     # V3 工作流动作（支持自动拾取上一步媒体海报）
@@ -1207,18 +1243,14 @@ class MeoWMsg(_PluginBase):
 
     @staticmethod
     def _extract_context_images(context: ActionContext) -> tuple[str, str]:
-        """若工作流未手动指定图片，尝试从前序媒体列表分别提取海报与背景图。"""
-        poster = ""
-        backdrop = ""
+        """从首个有配图的媒体提取海报与背景图，避免把不同作品拼在同一张卡片中。"""
         for media in getattr(context, "medias", None) or []:
             item = as_mapping(media)
-            if not poster:
-                poster = web_url(item.get("poster_path"), relative=True)
-            if not backdrop:
-                backdrop = web_url(item.get("backdrop_path") or item.get("image"), relative=True)
-            if poster and backdrop:
-                break
-        return poster, backdrop
+            poster = web_url(item.get("poster_path"), relative=True)
+            backdrop = web_url(item.get("backdrop_path") or item.get("image"), relative=True)
+            if poster or backdrop:
+                return poster, backdrop
+        return "", ""
 
     def send_workflow(
         self,
@@ -1243,7 +1275,7 @@ class MeoWMsg(_PluginBase):
                 if step.message
             )
         ctx_poster, ctx_backdrop = self._extract_context_images(context)
-        ok = self._deliver(
+        result = self._deliver(
             {
                 "title": clean(title) or "MoviePilot 工作流",
                 "text": body,
@@ -1255,7 +1287,7 @@ class MeoWMsg(_PluginBase):
             render_mode=clean(render_mode) or self._render_mode,
             layout_mode=clean(layout_mode) or self._layout_mode,
         )
-        return ok, context
+        return result.success, context
 
     def stop_service(self) -> None:
         """停用事件处理，取消本实例尚未发出的测试通知。"""

@@ -1,14 +1,15 @@
 {
   "MeoWMsg": {
     "name": "MeoW消息通知",
-    "description": "适配 MoviePilot V3：实探海报比例智能双布局、锁屏净化、原位切图、详情历史与智能体联动。",
+    "description": "将 MoviePilot V3 通知推送到 MeoW，支持海报自适应排版、双图切换、推送统计、工作流和智能体。",
     "labels": "消息通知",
-    "version": "2.9.3",
+    "version": "2.10.0",
     "icon": "https://raw.githubusercontent.com/wangtao6616-gif/MoviePilot-Plugins-XIGUA/main/icons/MeoW_A.png",
     "author": "XIGUA",
     "level": 1,
     "system_version": ">=3.0.0",
     "history": {
+      "v2.10.0": "按 MeoW 消息包大小保留更多正文和双图，超限时自动精简。图片探测使用 MoviePilot 安全校验与短时失败缓存。记录实际发送的版式和高度，区分已受理、失败与未确认。今日统计可超过 30 条，清空前有新推送需重新确认。修正无类型消息筛选和工作流配图混用。",
       "v2.9.3": "修复 MeoW App 中自动图文通知的海报、正文和按钮整体缩小。恢复按显示宽度排版，自动高度为换行留出余量，高度不足时优先缩小竖版短通知的海报。",
       "v2.9.2": "修复 MeoW App 双图通知底部预留过多。自动高度按主图、正文和按钮估算，副图在剩余空间内等比缩放。",
       "v2.9.1": "优化首页双列通知的标题空间、弹窗遮罩和筛选状态。原生手机小组件提供四项指标和最近四条通知。送达率补充失败数，优化纯文本、强制卡片及跨年时间的显示。",

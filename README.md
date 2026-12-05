@@ -13,6 +13,7 @@
 │   └── meowmsg/             # MeoW 消息通知
 │       ├── __init__.py      # 插件主类，目录名 = 类名小写
 │       ├── notice.py        # 通知内容构建
+│       ├── dashboard.py     # 首页推送概览和手机小组件指标
 │       └── README.md        # 插件使用说明
 ├── icons/                   # 插件图标
 └── scripts/
@@ -63,6 +64,15 @@ python scripts/check_versions.py
 ```
 
 脚本会检查 V3 源码目录和索引条目是否一一对应、主类名是否匹配、三处版本是否一致、`history` 是否倒序，以及本地图标是否存在。
+
+插件测试使用 MoviePilot V3 的开发环境。假设已配置好的宿主源码位于同级目录 `MoviePilot`，在本仓库根目录运行以下 PowerShell 命令。
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path ..\MoviePilot).Path
+& ..\MoviePilot\.venv\Scripts\python.exe -m pytest -q tests
+```
+
+V3 测试通过宿主的 `prepare_v3_backend` 加载本仓插件，使用临时 SQLite 数据库并拦截外网请求。只检查仓库工具可单独运行 `python -m pytest tests/tools`。
 
 ## 安装方式说明
 

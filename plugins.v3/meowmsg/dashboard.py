@@ -360,6 +360,22 @@ def _is_card(item: Mapping[str, Any]) -> bool:
     return mode not in ("纯文本", "摘要纯文本") and bool(mode or item.get("height"))
 
 
+def day_count(
+    stats: Mapping[str, Any], history: Sequence[Mapping[str, Any]], day: str, history_limit: int,
+) -> tuple[int, bool]:
+    """统计当天的通知条数。旧版记录已滚动截断时，保留下限标记直到次日。"""
+    if clean(stats.get("last_time"))[:10] == day and "day_count" in stats:
+        return stats["day_count"], bool(stats.get("day_partial"))
+    count = sum(clean(item.get("time"))[:10] == day for item in history)
+    return count, count == history_limit and count < stats["success"] + stats["failed"]
+
+
+def status_label(item: Mapping[str, Any]) -> str:
+    if item.get("ok"):
+        return "已受理"
+    return "未确认" if item.get("uncertain") else "失败"
+
+
 def build_overview_metrics(
     stats: Mapping[str, Any], history: Sequence[Mapping[str, Any]], *,
     render_mode: str, layout_mode: str, body_font_size: int, history_limit: int,
@@ -369,8 +385,8 @@ def build_overview_metrics(
     today = (now or datetime.now()).date().isoformat()
     failed = stats["failed"]
     total = stats["success"] + failed
-    today_count = sum(clean(item.get("time"))[:10] == today for item in history)
-    today_text = f"{today_count}+" if today_count == history_limit and today_count < total else str(today_count)
+    count, partial = day_count(stats, history, today, history_limit)
+    today_text = f"{count}+" if partial else str(count)
     rate = "100%" if total else "—"
     if total and failed:
         rate = f"{stats['success'] / total:.1%} ({failed}败)"
@@ -386,7 +402,7 @@ def build_overview_metrics(
 
     return [
         {"id": "push_count", "label": "今日 / 累计", "value": f"{today_text} / {total}"},
-        {"id": "delivery_rate", "label": "送达率", "value": rate, "tone": "warning" if failed else "default"},
+        {"id": "delivery_rate", "label": "受理率", "value": rate, "tone": "warning" if failed else "default"},
         {"id": "layout", "label": "当前版式", "value": strategy},
         {"id": "card_ratio", "label": "图文占比", "value": card_ratio},
     ]
@@ -408,10 +424,10 @@ def _history_entry(item: Mapping[str, Any], now: datetime, *, in_popover: bool =
     stamp = clean(item.get("time")) or "—"
     mode = clean(item.get("mode")) or "—"
     if item.get("height"):
-        mode = f"{mode} ({item['height']}vp)"
+        mode = f"{mode} ({item['height']}px)"
     icon, tone = _category_visual(category)
     status_tone = "success" if ok else "error"
-    status = [_node("span", f"meow-pill meow-tone-{status_tone}", text="已送达" if ok else "失败")]
+    status = [_node("span", f"meow-pill meow-tone-{status_tone}", text=status_label(item))]
     if expandable:
         status.append(_node("VIcon", "meow-chevron", icon="mdi-chevron-down", size=14))
     row = [

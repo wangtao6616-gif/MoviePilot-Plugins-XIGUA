@@ -1,18 +1,20 @@
 """将 MoviePilot V3 的消息内容转换为 MeoW 通知和图文卡片。"""
 
+import json
 import struct
 import threading
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from html import escape
 from math import ceil
 from pathlib import PureWindowsPath
+from time import monotonic
 from typing import Any
 from urllib.parse import urlsplit
 
 from app.sdk.config import settings
-from app.sdk.network import RequestUtils
+from app.sdk.network import RequestUtils, SecurityUtils
 
 MP_ICON = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/v3/public/android-chrome-192x192.png"
 DEFAULT_CARD_WIDTH = 260
@@ -26,9 +28,13 @@ _ACTION_PADDING_REM = (1.4, 3)
 _ACTION_GAP_REM = 2
 _ACTION_TOP_REM = 2.4
 _DEFAULT_FONT_REM = round(100 * DEFAULT_BODY_FONT_SIZE / DEFAULT_CARD_WIDTH, 2)
-_HTML_MSG_BUDGET = 1450  # UTF-16 代码单元，给消息包中的另一份正文、标题与链接留出空间
+_PACKAGE_UNITS = 4096
+_ENVELOPE_RESERVE = 384  # MeoW 组包字段不完全公开，留出余量，服务端 413 仍是最终判断
+_COMPACT_UNITS = 560
+_SUMMARY_SUFFIX = "\n（此通知为摘要）"
+_IMAGE_HEADER_BYTES = 32 * 1024
 _RATIO_CACHE_LIMIT = 256
-_RATIO_CACHE: OrderedDict[str, float] = OrderedDict()
+_RATIO_CACHE: OrderedDict[str, tuple[float, float | None]] = OrderedDict()
 _RATIO_LOCK = threading.Lock()
 
 
@@ -74,10 +80,41 @@ def web_url(value: Any, *, relative: bool = False) -> str:
 
 def clip_units(text: str, limit: int) -> str:
     """按 UTF-16 代码单元裁剪，同时保留完整的 Unicode 字符。"""
-    raw = text.encode("utf-16-le")
+    if limit <= 0:
+        return ""
+    raw = text[:limit + 1].encode("utf-16-le")
     if len(raw) <= limit * 2:
         return text
     return raw[: (limit - 1) * 2].decode("utf-16-le", errors="ignore").rstrip() + "…"
+
+
+def _json_units(text: str) -> int:
+    """组包后的字符串长度，计入换行、引号等转义，外侧引号计入预留空间。"""
+    return len(json.dumps(text, ensure_ascii=False).encode("utf-16-le")) // 2 - 2
+
+
+def _body_budget(title: str, url: str, icon: str, category: str) -> int:
+    """通知栏和点击数据通常各带一份正文。按两份标题估算，保留完整链接。"""
+    extra = sum(_json_units(value) for value in (url, icon, category))
+    return (_PACKAGE_UNITS - _ENVELOPE_RESERVE - extra) // 2 - _json_units(title or "MoviePilot")
+
+
+def _fit_text(text: str, limit: int, size: Callable[[str], int] = _json_units) -> str:
+    """裁剪时按实际编码或渲染后的大小计算，避免切断 emoji 或 HTML 标签。"""
+    if len(text) <= limit and size(text) <= limit:
+        return text
+    low, high = 0, min(len(text), limit)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if size(text[:mid].rstrip() + "…") <= limit:
+            low = mid
+        else:
+            high = mid - 1
+    return text[:low].rstrip() + "…"
+
+
+def _category(value: str) -> str:
+    return "".join(c for c in value if c.isprintable()).strip()[:10].rstrip()
 
 
 # ----------------------------------------------------------------------
@@ -166,55 +203,56 @@ def _guess_ratio_by_hint(url: str, hint: str) -> float:
     return 1.5
 
 
+def _read_image_ratio(url: str, timeout: float) -> float | None:
+    """只向宿主允许的图片域名请求文件头，校验时不传递路径或查询参数。"""
+    parts = urlsplit(url)
+    domains = set(settings.SECURITY_IMAGE_DOMAINS)
+    domains.add(settings.TMDB_IMAGE_DOMAIN)
+    if getattr(settings, "BANGUMI_PROXY_ENABLE", False):
+        domains.add(settings.BANGUMI_IMAGE_DOMAIN)
+    if not SecurityUtils.is_safe_url(
+        f"{parts.scheme}://{parts.netloc}", domains, block_private=True,
+        allowed_private_ranges=getattr(settings, "IMAGE_PROXY_ALLOWED_PRIVATE_RANGES", []),
+    ):
+        return None
+
+    req = RequestUtils(
+        timeout=timeout, verify=True, proxies=settings.PROXY,
+        headers={"Range": f"bytes=0-{_IMAGE_HEADER_BYTES - 1}", "Accept-Encoding": "identity"},
+    )
+    with req.get_stream(url, allow_redirects=False) as response:
+        if response is None or response.status_code not in (200, 206):
+            return None
+        buf = bytearray()
+        for chunk in response.iter_content(chunk_size=8192):
+            buf.extend(chunk[:_IMAGE_HEADER_BYTES - len(buf)])
+            dims = parse_image_dimensions(bytes(buf))
+            if dims:
+                return max(0.35, min(3.5, dims[0] / dims[1]))
+            if len(buf) >= _IMAGE_HEADER_BYTES:
+                break
+    return None
+
+
 def probe_image_ratio(url: str, *, hint: str = "", timeout: float = 1.5) -> float:
-    """轻量探测图片宽高比 (width / height)，带线程安全内存缓存。"""
-    if not url:
-        return 1.5
-    if url == MP_ICON:
-        return 1.0
+    """成功缓存 1 小时，失败缓存 30 秒。失败时仍按当前消息的图片类型估算。"""
+    if not url or url == MP_ICON:
+        return 1.0 if url else 1.5
     with _RATIO_LOCK:
         cached = _RATIO_CACHE.get(url)
-        if cached is not None:
+        if cached and cached[0] > monotonic():
             _RATIO_CACHE.move_to_end(url)
-            return cached
-
-    ratio: float | None = None
-    response = None
+            return cached[1] or _guess_ratio_by_hint(url, hint)
     try:
-        proxies = getattr(settings, "PROXY", None)
-        req = RequestUtils(timeout=timeout, proxies=proxies, headers={"Range": "bytes=0-32767"})
-        response = req.get_res(url, stream=True)
-        if response is not None and 200 <= getattr(response, "status_code", 0) < 300:
-            buf = bytearray()
-            for chunk in response.iter_content(chunk_size=8192):
-                if not chunk:
-                    continue
-                buf.extend(chunk)
-                dims = parse_image_dimensions(bytes(buf))
-                if dims is not None:
-                    w, h = dims
-                    ratio = max(0.35, min(3.5, w / h))
-                    break
-                if len(buf) >= 65536:
-                    break
+        ratio = _read_image_ratio(url, timeout)
     except Exception:
         ratio = None
-    finally:
-        if response is not None:
-            try:
-                response.close()
-            except Exception:
-                pass
-
-    if ratio is None:
-        return _guess_ratio_by_hint(url, hint)
-
     with _RATIO_LOCK:
-        _RATIO_CACHE[url] = ratio
+        _RATIO_CACHE[url] = (monotonic() + (3600 if ratio else 30), ratio)
         _RATIO_CACHE.move_to_end(url)
         while len(_RATIO_CACHE) > _RATIO_CACHE_LIMIT:
             _RATIO_CACHE.popitem(last=False)
-    return ratio
+    return ratio or _guess_ratio_by_hint(url, hint)
 
 
 # ----------------------------------------------------------------------
@@ -494,32 +532,61 @@ class Notice:
         }
         return mapping.get(self.layout, "纯文本")
 
-    def payload(self, *, tier: str = "full") -> tuple[dict, dict]:
-        """tier: full(完整卡片) -> mini_html(极简保图卡片) -> compact(纯文本摘要)。"""
+    def title_for(self, tier: str) -> str:
         title = self.title or "MoviePilot"
+        return title if tier == "full" else _fit_text(title, 72)
+
+    def payload(self, *, tier: str = "full") -> tuple[dict, dict]:
+        """摘要按可用空间保留正文。收到 413 后使用更短的 compact 版本。"""
+        title = self.title_for(tier)
         url = self.url
+        icon = self.icon_url or MP_ICON
+        category = _category(self.category)
+        short_links = tier in ("mini_html", "compact")
+        if tier == "summary":
+            short_links = _body_budget(title, url, icon, category) - _json_units(_SUMMARY_SUFFIX) < _COMPACT_UNITS
+        if short_links:
+            # 不能从中间截断链接，否则会破坏签名或跳转目标。
+            if _json_units(url) > 350:
+                url = ""
+            if _json_units(icon) > 350:
+                icon = MP_ICON
         if tier == "mini_html" and self.mini_html:
-            title = clip_units(title, 72)
             body = self.mini_html
-            url = url if len(url.encode("utf-8")) <= 300 else ""
             params = {"msgType": "html", "htmlHeight": self.mini_height}
-        elif tier == "compact":
-            title = clip_units(title, 72)
-            body = clip_units(self.text or title, 560) + "\n（此通知为摘要）"
-            url = url if len(url.encode("utf-8")) <= 350 else ""
+        elif tier in ("summary", "compact"):
+            limit = _COMPACT_UNITS
+            if tier == "summary":
+                limit = _body_budget(title, url, icon, category) - _json_units(_SUMMARY_SUFFIX)
+            body = _fit_text(self.text or title, limit) + _SUMMARY_SUFFIX
             params = {}
         else:
             body = self.html or self.text or title
             params = {"msgType": "html", "htmlHeight": self.html_height} if self.html else {}
 
-        payload = {"title": title, "msg": body, "imgUrl": self.icon_url or MP_ICON}
-        if self.category:
-            category = "".join(c for c in self.category if c.isprintable()).strip()[:10]
-            if category:
-                payload["category"] = category
+        payload = {"title": title, "msg": body, "imgUrl": icon}
+        if category:
+            payload["category"] = category
         if url:
             payload["url"] = url
         return payload, params
+
+    def delivery_tiers(self) -> Iterator[str]:
+        """跳过预计超限的版本。调用方仅在服务端明确返回 413 时继续迭代。"""
+        attempted = False
+        for tier, available in (("full", self.html or self.layout == "text"), ("mini_html", self.mini_html)):
+            if not available:
+                continue
+            payload, _ = self.payload(tier=tier)
+            budget = _body_budget(
+                payload["title"], payload.get("url", ""), payload["imgUrl"], payload.get("category", ""),
+            )
+            if len(payload["msg"]) <= budget and _json_units(payload["msg"]) <= budget:
+                attempted = True
+                yield tier
+        if not attempted and _json_units(self.text[:_COMPACT_UNITS + 1]) > _COMPACT_UNITS:
+            yield "summary"
+        yield "compact"
 
 
 def _fit_sections_to_budget(
@@ -532,24 +599,46 @@ def _fit_sections_to_budget(
     *,
     ratio: float,
     font_rem: float,
+    budget: int,
 ) -> tuple[str, list[tuple[str, str]], list[str]]:
-    """超预算时先缩短正文，再去掉副图，返回实际参与高度计算的内容。"""
-    trimmed_sections = [
-        (clip_units(h, 40) if h else "", clip_units(c, 160) if c else "")
-        for h, c in sections[:4]
-    ]
-    for used_sections, used_buttons, extra in (
-        (sections, buttons, extra_image),
-        (trimmed_sections, buttons[:2], extra_image),
-        (trimmed_sections[:2], buttons[:1], None),
-    ):
-        html = render_html(
-            layout, picture, used_sections, used_buttons,
-            extra_image=extra, preview_text=preview_text, ratio=ratio, font_rem=font_rem,
-        )
-        if len(html.encode("utf-16-le")) // 2 <= _HTML_MSG_BUDGET:
-            break
-    return html, used_sections, _action_labels(used_buttons, extra)
+    """尽量保留双图和正文。空间不足时先合并段落，再裁剪文字或减少按钮。"""
+    if budget <= len(picture):
+        return "", [], []
+    options = [(buttons, extra_image)]
+    if len(buttons) > 1:
+        options.append((buttons[:1], extra_image))
+    if extra_image:
+        options.append((buttons[:1], None))
+        if buttons:
+            options.append(([], extra_image))
+    if buttons:
+        options.append(([], None))
+    for used_buttons, extra in options:
+        if sum(len(label) + len(url) for label, url in used_buttons) + len(extra[1] if extra else "") > budget:
+            continue
+
+        def render(blocks: list[tuple[str, str]], preview: str, actions=used_buttons, secondary=extra) -> str:
+            return render_html(
+                layout, picture, blocks, actions,
+                extra_image=secondary, preview_text=preview, ratio=ratio, font_rem=font_rem,
+            )
+
+        labels = _action_labels(used_buttons, extra)
+        if len(preview_text) <= budget:
+            html = render(sections, preview_text)
+            if _json_units(html) <= budget:
+                return html, sections, labels
+
+        def size(text: str) -> int:
+            return _json_units(render([("", text)], text))
+
+        # 若只剩锁屏预览都放不下的空间，先减少操作按钮或副图。
+        if size(clip_units(preview_text, 72)) > budget:
+            continue
+        fitted = _fit_text(preview_text, budget, size)
+        blocks = [("", fitted)]
+        return render(blocks, fitted), blocks, labels
+    return "", [], []
 
 
 def build_notice(
@@ -648,6 +737,14 @@ def build_notice(
     text = "\n\n".join(text_blocks)
     if not text:
         text = title or ("查看图片" if picture else "打开链接")
+        if not picture:
+            sections = [("", text)]
+
+    target = link or (image if native else "") or picture
+    if not target and buttons:
+        target = buttons[0][1]
+    final_icon = web_url(icon_url) or MP_ICON
+    category = _category(category)
 
     mode = render_mode if render_mode in ("auto", "html", "text") else "auto"
     use_html = (mode == "html") or (mode == "auto" and bool(picture or buttons))
@@ -658,7 +755,7 @@ def build_notice(
     mini_height = 160
     final_layout = "text"
 
-    if use_html:
+    if use_html and len(picture) < _PACKAGE_UNITS // 2:
         card_width = max(180, min(500, int(card_width or DEFAULT_CARD_WIDTH)))
         font_rem = round(100 * normalize_body_font_size(body_font_size) / card_width, 2)
         ratio = probe_image_ratio(picture, hint=picture_kind) if picture else 1.5
@@ -674,7 +771,7 @@ def build_notice(
 
         html, used_sections, action_labels = _fit_sections_to_budget(
             final_layout, picture, sections, buttons, extra_image, text,
-            ratio=ratio, font_rem=font_rem,
+            ratio=ratio, font_rem=font_rem, budget=_body_budget(title, target, final_icon, category),
         )
         calc_height = estimate_html_height(
             final_layout,
@@ -699,11 +796,6 @@ def build_notice(
                 font_rem=font_rem,
             )
 
-    target = link or (image if native else "") or picture
-    if not target and buttons:
-        target = buttons[0][1]
-
-    final_icon = web_url(icon_url) or MP_ICON
     return Notice(
         title=title,
         text=text,
