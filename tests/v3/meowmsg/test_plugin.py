@@ -38,7 +38,7 @@ def test_plugin_metadata() -> None:
     """插件元数据应与市场索引保持一致。"""
     plugin = _make_plugin()
     assert plugin.plugin_name == "MeoW消息通知"
-    assert plugin.plugin_version == "2.11.0"
+    assert plugin.plugin_version == "2.12.0"
     assert plugin.plugin_author == "XIGUA"
     assert plugin.author_url == "https://github.com/wangtao6616-gif"
     assert plugin.plugin_icon == "MeoW_A.png"
@@ -130,6 +130,7 @@ def test_get_form_defaults() -> None:
     assert defaults["msgtypes"] == []
     assert defaults["render_mode"] == "auto"
     assert defaults["card_width"] == 260
+    assert defaults["rich_width"] == 89
     assert defaults["body_font_size"] == 11
     field = next(
         field["props"] for row in form[0]["content"] for col in row["content"] for field in col["content"]
@@ -148,6 +149,17 @@ def test_font_size_normalizes_on_reload() -> None:
     ):
         plugin.init_plugin(config)
         assert plugin._body_font_size == expected
+
+
+def test_rich_width_setting_survives_reload_and_only_changes_rich_messages() -> None:
+    plugin = _make_plugin()
+    for value, expected in ((None, 89), ("", 89), ("95", 95), (-1, 70), (110, 100), ("bad", 89)):
+        plugin.init_plugin({"rich_width": value})
+        assert plugin._rich_width == expected
+    classic = {"title": "普通通知", "text": "普通正文"}
+    assert build_notice(classic, "", render_mode="html", rich_width=75).html == (
+        build_notice(classic, "", render_mode="html", rich_width=100).html
+    )
 
 
 def test_get_api_routes() -> None:
@@ -912,7 +924,8 @@ def test_rich_notice_event_preserves_template_and_query_params(wrapped):
 
 def test_rich_mode_form_test_card_api_and_workflow(monkeypatch):
     plugin = _stateful_plugin()
-    plugin.init_plugin({"enabled": True, "nickname": "nick", "render_mode": "rich", "body_font_size": 15})
+    plugin.init_plugin({"enabled": True, "nickname": "nick", "render_mode": "rich", "body_font_size": 15,
+                        "rich_width": "93"})
     form, _ = plugin.get_form()
     assert '"value": "rich"' in json.dumps(form)
     assert "富文本优先" in plugin.get_widget_data()["metrics"][2]["value"]
@@ -922,6 +935,8 @@ def test_rich_mode_form_test_card_api_and_workflow(monkeypatch):
     plugin._test_notice()
     sample = post.call_args.args[1]
     assert "<table>" in sample.html and "<code>15 px</code>" in sample.html
+    assert ".c{width:93%" in sample.html and "<details>" in sample.html
+    assert plugin.api_history().data["rich_width"] == 93
     assert plugin.api_send(MeoWSendRequest(text="大小：2 GB\n站点：A")).success
     assert "<th>大小</th>" in post.call_args.args[1].html
     request = MeoWSendRequest(rich_message="<mark>通知</mark>", rich_message_format="html")

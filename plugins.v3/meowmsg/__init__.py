@@ -24,6 +24,7 @@ from .dashboard import build_overview_dashboard, build_overview_metrics, day_cou
 from .notice import (
     DEFAULT_BODY_FONT_SIZE,
     DEFAULT_CARD_WIDTH,
+    DEFAULT_RICH_WIDTH,
     MAX_BODY_FONT_SIZE,
     MIN_BODY_FONT_SIZE,
     MP_ICON,
@@ -33,6 +34,7 @@ from .notice import (
     build_notice,
     clean,
     normalize_body_font_size,
+    normalize_rich_width,
     web_url,
 )
 
@@ -98,7 +100,7 @@ class MeoWMsg(_PluginBase):
     plugin_name = "MeoW消息通知"
     plugin_desc = "将 MoviePilot V3 通知推送到 MeoW，支持富文本模板、海报自适应排版、双图切换、推送统计、工作流和智能体。"
     plugin_icon = "MeoW_A.png"
-    plugin_version = "2.11.0"
+    plugin_version = "2.12.0"
     plugin_author = "XIGUA"
     author_url = "https://github.com/wangtao6616-gif"
     plugin_config_prefix = "meowmsg_"
@@ -115,6 +117,7 @@ class MeoWMsg(_PluginBase):
     _layout_mode = "auto"
     _image_priority = "poster"
     _card_width = DEFAULT_CARD_WIDTH
+    _rich_width = DEFAULT_RICH_WIDTH
     _body_font_size = DEFAULT_BODY_FONT_SIZE
     _html_height = 0
     _icon_url = MP_ICON
@@ -151,6 +154,7 @@ class MeoWMsg(_PluginBase):
         except (TypeError, ValueError):
             self._card_width = DEFAULT_CARD_WIDTH
         self._body_font_size = normalize_body_font_size(config.get("body_font_size"))
+        self._rich_width = normalize_rich_width(config.get("rich_width"))
 
         try:
             self._html_height = max(0, int(config.get("html_height") or 0))
@@ -186,11 +190,12 @@ class MeoWMsg(_PluginBase):
                 "title": "MoviePilot 图文排版测试",
                 "rich_message_format": "html",
                 "rich_message": (
-                    "<p><b>✅ 入库通知示例</b></p>"
-                    "<table bordered striped compact>"
+                    "<p><b>WEB-DL 2160p · 2.8 GB</b></p>"
+                    "<table compact>"
                     "<tr><th>类型</th><td>科幻电影</td></tr>"
-                    f"<tr><th>详情字号</th><td><code>{self._body_font_size} px</code></td></tr>"
+                    f"<tr><th>排版</th><td><code>{self._body_font_size} px</code> · 宽度 {self._rich_width}%</td></tr>"
                     "<tr><th>状态</th><td>已整理到媒体库</td></tr></table>"
+                    "<details><summary>查看文件名</summary><p>MoviePilot.S01E01.2160p.WEB-DL.H265.mkv</p></details>"
                 ),
                 "text": f"详情字号：{self._body_font_size} px\n类型：科幻电影\n状态：已整理到媒体库",
                 "poster": self._icon_url,
@@ -344,7 +349,7 @@ class MeoWMsg(_PluginBase):
                                                 {"title": "强制 HTML 卡片", "value": "html"},
                                                 {"title": "始终纯文本（原生自适应）", "value": "text"},
                                             ],
-                                            "hint": "自动识别 MoviePilot 富文本。选「富文本优先」还可将多行“字段：值”排成表格。",
+                                            "hint": "通过 MeoW 原生 HTML 显示富文本。富文本优先还会把普通字段排成表格。",
                                             "persistent-hint": True,
                                         },
                                     }
@@ -428,7 +433,27 @@ class MeoWMsg(_PluginBase):
                                             "label": "卡片宽度校准（vp）",
                                             "type": "number",
                                             "placeholder": str(DEFAULT_CARD_WIDTH),
-                                            "hint": "默认 260，用于估算自动高度与字号。图文比例随显示宽度变化",
+                                            "hint": "用于估算自动高度与字号。默认 260，右边显示不全请调低富文本宽度。",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "rich_width",
+                                            "label": "富文本宽度（%）",
+                                            "type": "number",
+                                            "min": 70,
+                                            "max": 100,
+                                            "step": 1,
+                                            "placeholder": str(DEFAULT_RICH_WIDTH),
+                                            "hint": "默认 89%，为右侧链接图标留出空间。留白较多时可调到 95–100%。",
                                             "persistent-hint": True,
                                         },
                                     }
@@ -482,7 +507,7 @@ class MeoWMsg(_PluginBase):
                                             "type": "info",
                                             "variant": "tonal",
                                             "text": (
-                                                "富文本使用通栏排版，优先显示模板内的封面。可勾选「保存后发送图文测试」查看效果。"
+                                                "富文本优先使用模板封面，竖图默认放在短字段左侧，横图放在上方。可勾选「保存后发送图文测试」查看效果。"
                                                 "锁屏摘要和原生纯文本的字号由设备控制。"
                                             ),
                                         },
@@ -504,6 +529,7 @@ class MeoWMsg(_PluginBase):
             "layout_mode": "auto",
             "image_priority": "poster",
             "card_width": DEFAULT_CARD_WIDTH,
+            "rich_width": DEFAULT_RICH_WIDTH,
             "body_font_size": DEFAULT_BODY_FONT_SIZE,
             "html_height": 0,
             "icon_url": MP_ICON,
@@ -555,7 +581,7 @@ class MeoWMsg(_PluginBase):
     ) -> None:
         mode, height = notice.mode_label, notice.html_height
         if tier == "mini_html":
-            mode = "极简保图 · 上图下文" if notice.layout == "rich" else f"极简保图 · {mode}"
+            mode = "极简保图 · 左图右文" if notice.mini_layout == "portrait" else "极简保图 · 上图下文"
             height = notice.mini_height
         elif tier in ("summary", "compact"):
             mode, height = "摘要纯文本", 0
@@ -997,6 +1023,7 @@ class MeoWMsg(_PluginBase):
                 "render_mode": self._render_mode,
                 "layout_mode": self._layout_mode,
                 "card_width": self._card_width,
+                "rich_width": self._rich_width,
                 "body_font_size": self._body_font_size,
                 "stats": {key: stats[key] for key in EMPTY_STATS},
                 "history": history,
@@ -1164,6 +1191,7 @@ class MeoWMsg(_PluginBase):
             layout_mode=layout_mode or self._layout_mode,
             image_priority=self._image_priority,
             card_width=self._card_width,
+            rich_width=self._rich_width,
             body_font_size=self._body_font_size,
             html_height=self._html_height,
             icon_url=self._icon_url,
