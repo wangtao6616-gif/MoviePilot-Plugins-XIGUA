@@ -395,6 +395,8 @@ def build_overview_metrics(
     layout = {"portrait": "左图右文", "landscape": "上图下文"}.get(layout_mode)
     if render_mode == "text":
         strategy = "始终纯文本"
+    elif render_mode == "rich":
+        strategy = f"富文本优先 · {body_font_size}px"
     elif render_mode == "html":
         strategy = f"强制{layout or '双布局'} · {body_font_size}px"
     else:
@@ -512,7 +514,7 @@ def build_overview_dashboard(
     subtitle = f"{server_label} · @{nickname}" if nickname else f"{server_label} · 未绑定昵称"
     config_summary = "始终纯文本"
     if render_mode != "text":
-        mode = "强制卡片" if render_mode == "html" else "智能适配"
+        mode = {"html": "强制卡片", "rich": "富文本优先"}.get(render_mode, "智能适配")
         config_summary = f"{mode} · 宽度 {card_width}vp · 字号 {body_font_size}px"
     image = _node("VImg", src=f"./plugin_icon/{icon}", alt="", cover=True)
     image["slots"] = {"error": [_node("VIcon", icon="mdi-cat", size=19)]}

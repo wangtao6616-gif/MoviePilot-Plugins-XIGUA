@@ -38,7 +38,7 @@ def test_plugin_metadata() -> None:
     """插件元数据应与市场索引保持一致。"""
     plugin = _make_plugin()
     assert plugin.plugin_name == "MeoW消息通知"
-    assert plugin.plugin_version == "2.10.0"
+    assert plugin.plugin_version == "2.11.0"
     assert plugin.plugin_author == "XIGUA"
     assert plugin.author_url == "https://github.com/wangtao6616-gif"
     assert plugin.plugin_icon == "MeoW_A.png"
@@ -889,6 +889,64 @@ def test_event_filters_untyped_and_private_notices(monkeypatch) -> None:
     deliver.assert_not_called()
     send({"message": Message(title="无类型", userid=7)})
     assert deliver.call_args.args[1] == "其它"
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_rich_notice_event_preserves_template_and_query_params(wrapped):
+    plugin = _stateful_plugin()
+    plugin.init_plugin({"enabled": True, "nickname": "nick", "html_height": 238})
+    message = Message(title="入库", text="锁屏", rich_message="<b>电影</b>", rich_message_format="html",
+                      mtype=MessageType.Organize)
+    data = {"message": message} if wrapped else {**message.model_dump(), "type": message.mtype}
+    with patch("app.plugins.meowmsg.RequestUtils") as request:
+        post = request.return_value.post_res
+        post.return_value = Mock(status_code=200, json=lambda: {"status": 200, "data": True})
+        plugin.send(Event(EventType.NoticeMessage, data))
+        post.assert_called_once()
+        args = post.call_args.kwargs
+        assert args["params"] == {"msgType": "html", "htmlHeight": 238}
+        assert args["json"]["msg"].startswith("锁屏") and "<b>电影</b>" in args["json"]["msg"]
+    history = plugin.api_history().data["history"]
+    assert len(history) == 1 and history[0]["mode"] == "通知富文本" and history[0]["height"] == 238
+
+
+def test_rich_mode_form_test_card_api_and_workflow(monkeypatch):
+    plugin = _stateful_plugin()
+    plugin.init_plugin({"enabled": True, "nickname": "nick", "render_mode": "rich", "body_font_size": 15})
+    form, _ = plugin.get_form()
+    assert '"value": "rich"' in json.dumps(form)
+    assert "富文本优先" in plugin.get_widget_data()["metrics"][2]["value"]
+    monkeypatch.setattr("app.plugins.meowmsg.notice.probe_image_ratio", lambda *args, **kwargs: 1)
+    post = Mock(return_value=(200, True, "OK"))
+    monkeypatch.setattr(plugin, "_post", post)
+    plugin._test_notice()
+    sample = post.call_args.args[1]
+    assert "<table>" in sample.html and "<code>15 px</code>" in sample.html
+    assert plugin.api_send(MeoWSendRequest(text="大小：2 GB\n站点：A")).success
+    assert "<th>大小</th>" in post.call_args.args[1].html
+    request = MeoWSendRequest(rich_message="<mark>通知</mark>", rich_message_format="html")
+    assert plugin.api_send(request).success
+    assert "<mark>通知</mark>" in post.call_args.args[1].html
+    context = ActionContext(content="不应附带的上一步内容")
+    assert plugin.send_workflow(context, rich_message="**整理完成**")[0]
+    assert "<b>整理完成</b>" in post.call_args.args[1].html and post.call_args.args[1].text == "整理完成"
+
+
+def test_rich_413_retries_once_with_a_plain_summary():
+    plugin = _stateful_plugin()
+    plugin.init_plugin({"enabled": True, "nickname": "nick"})
+    with patch("app.plugins.meowmsg.RequestUtils") as request:
+        post = request.return_value.post_res
+        post.side_effect = [
+            Mock(status_code=200, json=lambda: {"status": 413, "data": False}),
+            Mock(status_code=200, json=lambda: {"status": 200, "data": True}),
+        ]
+        assert plugin.api_send(MeoWSendRequest(rich_message="<p>整理完成</p>", rich_message_format="html")).success
+        assert post.call_count == 2
+        assert post.call_args.kwargs["params"] == {}
+        assert post.call_args.kwargs["json"]["msg"] == "整理完成\n（此通知为摘要）"
+    history = plugin.api_history().data["history"]
+    assert len(history) == 1 and history[0]["mode"] == "摘要纯文本"
 
 
 def test_clear_confirmation_does_not_erase_new_notifications_at_limit() -> None:

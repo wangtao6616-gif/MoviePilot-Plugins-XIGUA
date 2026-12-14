@@ -16,7 +16,10 @@ from urllib.parse import urlsplit
 from app.sdk.config import settings
 from app.sdk.network import RequestUtils, SecurityUtils
 
+from .richtext import RichBody, field_table, line_width, parse_rich_text
+
 MP_ICON = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/v3/public/android-chrome-192x192.png"
+RENDER_MODES = ("auto", "rich", "html", "text")
 DEFAULT_CARD_WIDTH = 260
 DEFAULT_BODY_FONT_SIZE = 11
 MIN_BODY_FONT_SIZE = 9
@@ -258,11 +261,6 @@ def probe_image_ratio(url: str, *, hint: str = "", timeout: float = 1.5) -> floa
 # ----------------------------------------------------------------------
 # 按需精简 CSS + 精准高度估算 + 极简防超长渲染
 # ----------------------------------------------------------------------
-def _line_width(line: str) -> float:
-    """以半个字号为单位估宽。西文字母平均略宽于半个字号，长链接需计入这部分宽度。"""
-    return sum(1.1 if ch.isascii() else 2 for ch in line)
-
-
 def _text_height_rem(
     sections: list[tuple[str, str]], font_rem: float, width_rem: float = 100,
     beside_poster_rem: float = float("inf"),
@@ -278,7 +276,7 @@ def _text_height_rem(
             if part_index and heading and content:
                 height += 0.6
             for line in part.splitlines():
-                remaining = max(1, _line_width(line))
+                remaining = max(1, line_width(line))
                 while remaining > 0:
                     remaining -= narrow_cols if height < beside_poster_rem else full_cols
                     height += font_rem * _LINE_HEIGHT
@@ -324,7 +322,7 @@ def _actions_height_rem(labels: list[str]) -> float:
     height = _ACTION_TOP_REM
     row_width = row_height = 0.0
     for label in labels:
-        text_width = _line_width(" ".join(label.split())) * _ACTION_FONT_REM / 2
+        text_width = line_width(" ".join(label.split())) * _ACTION_FONT_REM / 2
         width = min(100, text_width + 2 * padding_x)
         lines = max(1, ceil(text_width / (100 - 2 * padding_x)))
         button_height = lines * _ACTION_FONT_REM * _LINE_HEIGHT + 2 * padding_y
@@ -352,6 +350,7 @@ def estimate_html_height(
     card_width: int = DEFAULT_CARD_WIDTH,
     fixed_height: int = 0,
     font_rem: float = _DEFAULT_FONT_REM,
+    rich_height: float = 0,
 ) -> int:
     """按卡片实际使用的字号、正文、海报及按钮估算 MeoW htmlHeight。"""
     if fixed_height and fixed_height > 0:
@@ -360,7 +359,7 @@ def estimate_html_height(
     cw = max(180, min(500, int(card_width or DEFAULT_CARD_WIDTH)))
     body = _measure_body(layout, ratio, sections, font_rem)
     # 给 WebView 的字体和换行差异留一行余量。副图沿用主视图分配到的高度。
-    total_height = 2 + body.height + _actions_height_rem(action_labels) + font_rem * _LINE_HEIGHT
+    total_height = 2 + body.height + rich_height + _actions_height_rem(action_labels) + font_rem * _LINE_HEIGHT
     return max(32, ceil(total_height * cw / 100))
 
 
@@ -375,7 +374,7 @@ def _lockscreen_preview(text: str, *, has_picture: bool) -> str:
 
 def _build_css(
     layout: str, body: _CardBody, font_rem: float, sections: list[tuple[str, str]],
-    action_labels: list[str], *, has_extra: bool, compact: bool,
+    action_labels: list[str], *, has_extra: bool, compact: bool, rich: RichBody | None = None,
 ) -> str:
     """完整与极简卡片共享字号、海报尺寸和深色模式，只携带当前版式用到的规则。"""
     rules = [
@@ -385,7 +384,9 @@ def _build_css(
         f".c{{font:{font_rem:g}rem/{_LINE_HEIGHT} sans-serif;color:#222;overflow-wrap:anywhere;"
         "-webkit-text-size-adjust:100%;padding:1rem 0}",
     ]
-    if not compact:
+    if rich:
+        rules.append(rich.styles(compact))
+    if not compact and sections:
         rules.append(".s{white-space:pre-line}")
         if len(sections) > 1:
             rules.append(".s+.s{margin-top:2rem}")
@@ -404,8 +405,9 @@ def _build_css(
             "display:block;object-fit:contain;border-radius:2rem}"
         )
     elif layout == "landscape":
+        fit = "contain" if rich else "cover"
         rules.append(
-            f".p{{width:min(100%,100rem);height:{body.poster_height:.4g}rem;object-fit:cover;"
+            f".p{{width:min(100%,100rem);height:{body.poster_height:.4g}rem;object-fit:{fit};"
             "border-radius:3rem;margin:0 auto 2.4rem;display:block}"
         )
     if action_labels:
@@ -450,10 +452,14 @@ def render_html(
     ratio: float = 2 / 3,
     font_rem: float = _DEFAULT_FONT_REM,
     compact: bool = False,
+    rich: RichBody | None = None,
 ) -> str:
     """构建带锁屏摘要的 HTML 卡片，按 WebView 可用宽度排版。"""
     body = _measure_body(layout, ratio, sections, font_rem)
-    sec_html = escape(sections[0][1]) if compact else _render_sections(sections)
+    if rich:
+        sec_html = rich.markup + _render_sections(sections)
+    else:
+        sec_html = escape(sections[0][1]) if compact else _render_sections(sections)
 
     if picture and layout in ("portrait", "landscape"):
         img = f'<img class=p src="{escape(picture)}">'
@@ -486,7 +492,7 @@ def render_html(
         content = f"{main_body}{act_html}"
 
     css = _build_css(
-        layout, body, font_rem, sections, action_labels, has_extra=bool(extra_image), compact=compact,
+        layout, body, font_rem, sections, action_labels, has_extra=bool(extra_image), compact=compact, rich=rich,
     )
     preview = _lockscreen_preview(preview_text, has_picture=bool(picture))
     return f"{preview}<style>{css}</style><div class=c>{content}</div>"
@@ -527,6 +533,7 @@ class Notice:
         mapping = {
             "portrait": "左图右文",
             "landscape": "上图下文",
+            "rich": "通知富文本",
             "html": "富文本卡片",
             "text": "纯文本",
         }
@@ -641,6 +648,29 @@ def _fit_sections_to_budget(
     return "", [], []
 
 
+def _fit_rich_to_budget(
+    rich: RichBody, picture: str, notes: list[tuple[str, str]], buttons: list[tuple[str, str]],
+    preview: str, *, ratio: float, font_rem: float, budget: int,
+) -> tuple[str, list[str], float]:
+    """模板使用整行宽度。先精简样式和按钮，再缩短文字，装不下时交给原图文回退。"""
+    if len(picture) >= budget:
+        return "", [], 0
+    options = [(buttons, False), (buttons, True)]
+    if buttons:
+        options.append(([], True))
+    for body in rich.variants(font_rem):
+        if len(body.markup) + len(picture) > budget:
+            continue
+        for actions, compact in options:
+            html = render_html(
+                "landscape" if picture else "html", picture, notes, actions,
+                preview_text=preview, ratio=ratio, font_rem=font_rem, compact=compact, rich=body,
+            )
+            if _json_units(html) <= budget:
+                return html, _action_labels(actions, None), body.height
+    return "", [], 0
+
+
 def build_notice(
     data: Mapping,
     category: str,
@@ -653,23 +683,33 @@ def build_notice(
     html_height: int = 0,
     icon_url: str = "",
 ) -> Notice | None:
-    """解析 V3 通知并按图片真实比例自动选择「左图右文 / 上图下文 / 原生纯文本」。"""
-    rich = as_mapping(data.get("rich_content"))
-    title = clean(data.get("title")) or clean(rich.get("title"))
+    """优先显示宿主富文本，保留普通正文用于锁屏、原生文本模式与超限回退。"""
+    mode = render_mode if render_mode in RENDER_MODES else "auto"
+    card_width = max(180, min(500, int(card_width or DEFAULT_CARD_WIDTH)))
+    font_rem = round(100 * normalize_body_font_size(body_font_size) / card_width, 2)
+    source = clean(data.get("rich_message"))
+    fmt = clean(data.get("rich_message_format")).lower()
+    plain = clean(data.get("text"))
+    if mode == "rich" and not source and not data.get("rich_content"):
+        source, fmt = field_table(plain), "html"
+    template = parse_rich_text(source, fmt, resolve=lambda url: web_url(url, relative=True), font_rem=font_rem)
+    structured = as_mapping(data.get("rich_content"))
+    title = clean(data.get("title")) or clean(structured.get("title"))
     sections: list[tuple[str, str]] = []
-    if clean(rich.get("title")) and clean(rich["title"]) != title:
-        sections.append((clean(rich["title"]), ""))
-    for block in rich.get("blocks") or []:
+    if clean(structured.get("title")) and clean(structured["title"]) != title:
+        sections.append((clean(structured["title"]), ""))
+    for block in structured.get("blocks") or []:
         item = as_mapping(block)
         heading, content = clean(item.get("title")), clean(item.get("text"))
         if heading or content:
             sections.append((heading, content))
 
     if not any(content for _, content in sections):
-        fallback = clean(data.get("text")) or clean(data.get("rich_message"))
+        fallback = plain or (template.text if template else "")
         if fallback and fallback != "\n".join(heading for heading, _ in sections):
             sections.append(("", fallback))
 
+    notes_start = len(sections)
     caption = clean(data.get("voice_caption"))
     if caption and all(caption != content for _, content in sections):
         sections.append(("", caption))
@@ -700,6 +740,10 @@ def build_notice(
 
     picture, picture_kind = candidates[0] if candidates else ("", "")
     other, other_kind = candidates[1] if len(candidates) > 1 else ("", "")
+    if template and template.cover and not (native and image):
+        picture = template.cover
+        picture_kind = "poster" if picture == poster and picture != backdrop else "backdrop"
+        other = ""
 
     if (image_ref and not image and native) or (not picture and (image_ref or data.get("poster") or data.get("backdrop"))):
         sections.append(("", "图片请在 MoviePilot 中查看"))
@@ -709,7 +753,7 @@ def build_notice(
         extra_label = "切换海报" if other_kind == "poster" else "切换配图"
         extra_image = (extra_label, other)
 
-    link = web_url(data.get("link"), relative=True)
+    link = web_url(data.get("link"), relative=True) or (template.link if template else "")
     buttons: list[tuple[str, str]] = []
     for row in data.get("buttons") or []:
         if not isinstance(row, (list, tuple)):
@@ -746,8 +790,7 @@ def build_notice(
     final_icon = web_url(icon_url) or MP_ICON
     category = _category(category)
 
-    mode = render_mode if render_mode in ("auto", "html", "text") else "auto"
-    use_html = (mode == "html") or (mode == "auto" and bool(picture or buttons))
+    use_html = mode != "text" and (mode == "html" or bool(template or picture or buttons))
 
     html = ""
     mini_html = ""
@@ -756,38 +799,43 @@ def build_notice(
     final_layout = "text"
 
     if use_html and len(picture) < _PACKAGE_UNITS // 2:
-        card_width = max(180, min(500, int(card_width or DEFAULT_CARD_WIDTH)))
-        font_rem = round(100 * normalize_body_font_size(body_font_size) / card_width, 2)
         ratio = probe_image_ratio(picture, hint=picture_kind) if picture else 1.5
-        if picture:
-            if layout_mode == "portrait":
-                final_layout = "portrait"
-            elif layout_mode == "landscape":
-                final_layout = "landscape"
-            else:
-                final_layout = "portrait" if ratio < 1.1 else "landscape"
+        budget = _body_budget(title, target, final_icon, category)
+        layout = "landscape" if picture else "html"
+        rich_height = 0
+        if template:
+            used_sections = sections[notes_start:]
+            html, action_labels, rich_height = _fit_rich_to_budget(
+                template, picture, used_sections, buttons, text, ratio=ratio, font_rem=font_rem, budget=budget,
+            )
+        if html:
+            final_layout = "rich"
         else:
-            final_layout = "html"
-
-        html, used_sections, action_labels = _fit_sections_to_budget(
-            final_layout, picture, sections, buttons, extra_image, text,
-            ratio=ratio, font_rem=font_rem, budget=_body_budget(title, target, final_icon, category),
-        )
+            if picture:
+                layout = layout_mode if layout_mode in ("portrait", "landscape") else (
+                    "portrait" if ratio < 1.1 else "landscape"
+                )
+            final_layout = layout
+            html, used_sections, action_labels = _fit_sections_to_budget(
+                layout, picture, sections, buttons, extra_image, text,
+                ratio=ratio, font_rem=font_rem, budget=budget,
+            )
         calc_height = estimate_html_height(
-            final_layout,
+            layout,
             ratio,
             used_sections,
             action_labels,
             card_width=card_width,
             fixed_height=html_height,
             font_rem=font_rem,
+            rich_height=rich_height,
         )
         if picture:
             mini_html = render_mini_image_html(
-                final_layout, picture, text, ratio=ratio, font_rem=font_rem,
+                layout, picture, text, ratio=ratio, font_rem=font_rem,
             )
             mini_height = estimate_html_height(
-                final_layout,
+                layout,
                 ratio,
                 [("", _mini_text(text))],
                 [],

@@ -27,6 +27,7 @@ from .notice import (
     MAX_BODY_FONT_SIZE,
     MIN_BODY_FONT_SIZE,
     MP_ICON,
+    RENDER_MODES,
     Notice,
     as_mapping,
     build_notice,
@@ -81,6 +82,8 @@ class MeoWSendRequest(BaseModel):
 
     title: str = "MoviePilot"
     text: str = ""
+    rich_message: str = ""
+    rich_message_format: str = "markdown"
     image: str = ""
     poster: str = ""
     link: str = ""
@@ -93,9 +96,9 @@ class MeoWMsg(_PluginBase):
     """将 MoviePilot V3 通知、工作流与 AI 智能体消息推送到 MeoW。"""
 
     plugin_name = "MeoW消息通知"
-    plugin_desc = "将 MoviePilot V3 通知推送到 MeoW，支持海报自适应排版、双图切换、推送统计、工作流和智能体。"
+    plugin_desc = "将 MoviePilot V3 通知推送到 MeoW，支持富文本模板、海报自适应排版、双图切换、推送统计、工作流和智能体。"
     plugin_icon = "MeoW_A.png"
-    plugin_version = "2.10.0"
+    plugin_version = "2.11.0"
     plugin_author = "XIGUA"
     author_url = "https://github.com/wangtao6616-gif"
     plugin_config_prefix = "meowmsg_"
@@ -135,7 +138,7 @@ class MeoWMsg(_PluginBase):
         self._include_directed = bool(config.get("include_directed"))
 
         mode = clean(config.get("render_mode")) or "auto"
-        self._render_mode = mode if mode in ("auto", "html", "text") else "auto"
+        self._render_mode = mode if mode in RENDER_MODES else "auto"
 
         layout = clean(config.get("layout_mode")) or "auto"
         self._layout_mode = layout if layout in ("auto", "portrait", "landscape") else "auto"
@@ -176,22 +179,20 @@ class MeoWMsg(_PluginBase):
                 self._test_notice()
 
     def _test_notice(self) -> None:
-        """验证 MP 图标、锁屏纯文本摘要、智能双布局卡片与点击跳转。"""
+        """用同一条消息验证锁屏摘要、详情表格和原生纯文本模式。"""
         self._test_scheduled = False
         self._deliver(
             {
                 "title": "MoviePilot 图文排版测试",
-                "rich_content": {
-                    "blocks": [
-                        {
-                            "title": "入库通知示例",
-                            "text": (
-                                f"详情字号：{self._body_font_size} px\n"
-                                "类型：科幻电影\n状态：已整理到媒体库"
-                            ),
-                        }
-                    ]
-                },
+                "rich_message_format": "html",
+                "rich_message": (
+                    "<p><b>✅ 入库通知示例</b></p>"
+                    "<table bordered striped compact>"
+                    "<tr><th>类型</th><td>科幻电影</td></tr>"
+                    f"<tr><th>详情字号</th><td><code>{self._body_font_size} px</code></td></tr>"
+                    "<tr><th>状态</th><td>已整理到媒体库</td></tr></table>"
+                ),
+                "text": f"详情字号：{self._body_font_size} px\n类型：科幻电影\n状态：已整理到媒体库",
                 "poster": self._icon_url,
                 "link": "#/plugins",
             },
@@ -338,11 +339,12 @@ class MeoWMsg(_PluginBase):
                                             "model": "render_mode",
                                             "label": "消息排版模式",
                                             "items": [
-                                                {"title": "智能适配（图文卡片 / 纯文原生）", "value": "auto"},
+                                                {"title": "智能适配（富文本 / 图文 / 纯文本）", "value": "auto"},
+                                                {"title": "富文本优先（普通字段转表格）", "value": "rich"},
                                                 {"title": "强制 HTML 卡片", "value": "html"},
                                                 {"title": "始终纯文本（原生自适应）", "value": "text"},
                                             ],
-                                            "hint": "签到等纯长文本走原生，含海报走智能卡片",
+                                            "hint": "自动识别 MoviePilot 富文本。选「富文本优先」还可将多行“字段：值”排成表格。",
                                             "persistent-hint": True,
                                         },
                                     }
@@ -480,7 +482,7 @@ class MeoWMsg(_PluginBase):
                                             "type": "info",
                                             "variant": "tonal",
                                             "text": (
-                                                "调整字号后，可勾选「保存后发送图文测试」在 MeoW 中查看效果。"
+                                                "富文本使用通栏排版，优先显示模板内的封面。可勾选「保存后发送图文测试」查看效果。"
                                                 "锁屏摘要和原生纯文本的字号由设备控制。"
                                             ),
                                         },
@@ -553,7 +555,8 @@ class MeoWMsg(_PluginBase):
     ) -> None:
         mode, height = notice.mode_label, notice.html_height
         if tier == "mini_html":
-            mode, height = f"极简保图 · {mode}", notice.mini_height
+            mode = "极简保图 · 上图下文" if notice.layout == "rich" else f"极简保图 · {mode}"
+            height = notice.mini_height
         elif tier in ("summary", "compact"):
             mode, height = "摘要纯文本", 0
         with self._history_lock:
@@ -586,12 +589,15 @@ class MeoWMsg(_PluginBase):
             history = self._load_history()
             pending = self._load_confirm()
         layout_map = {"auto": "智能双布局", "portrait": "左图右文", "landscape": "上图下文"}
+        layout = {"rich": "富文本优先", "text": "始终纯文本"}.get(
+            self._render_mode, layout_map.get(self._layout_mode, "智能双布局")
+        )
         ready = self.get_state()
 
         summary_cards = [
             ("服务状态", "运行中" if ready else "未就绪", "success" if ready else "warning"),
             ("绑定昵称", self._nickname or "未配置", "primary"),
-            ("图文版式", layout_map.get(self._layout_mode, "智能双布局"), "info"),
+            ("图文版式", layout, "info"),
             ("成功 / 失败", f"{stats['success']} / {stats['failed']}", "success" if stats["failed"] == 0 else "error"),
         ]
 
@@ -976,7 +982,7 @@ class MeoWMsg(_PluginBase):
                 "methods": ["POST"],
                 "auth": "bear",
                 "summary": "通过 MeoW 发送通知",
-                "description": "使用当前插件配置向 MeoW 推送一条图文或纯文本通知",
+                "description": "使用当前插件配置向 MeoW 推送一条富文本、图文或纯文本通知",
             },
         ]
 
@@ -1048,6 +1054,8 @@ class MeoWMsg(_PluginBase):
             {
                 "title": body.title,
                 "text": body.text,
+                "rich_message": body.rich_message,
+                "rich_message_format": body.rich_message_format,
                 "image": body.image,
                 "poster": body.poster,
                 "link": body.link,
@@ -1263,12 +1271,14 @@ class MeoWMsg(_PluginBase):
         category: str = "工作流",
         render_mode: str = "",
         layout_mode: str = "",
+        rich_message: str = "",
+        rich_message_format: str = "markdown",
     ) -> tuple[bool, ActionContext]:
         """使用显式参数或上一步的文本、媒体海报/背景图与执行记录推送。"""
         if not self.get_state():
             return False, context
-        body = clean(text) or clean(context.content)
-        if not body:
+        body = clean(text) or ("" if clean(rich_message) else clean(context.content))
+        if not body and not clean(rich_message):
             body = "\n".join(
                 f"{step.action}：{step.message}"
                 for step in (context.execute_history or [])
@@ -1279,6 +1289,8 @@ class MeoWMsg(_PluginBase):
             {
                 "title": clean(title) or "MoviePilot 工作流",
                 "text": body,
+                "rich_message": rich_message,
+                "rich_message_format": rich_message_format,
                 "poster": clean(poster) or ctx_poster,
                 "image": clean(image) or ctx_backdrop,
                 "link": link or "#/workflow",

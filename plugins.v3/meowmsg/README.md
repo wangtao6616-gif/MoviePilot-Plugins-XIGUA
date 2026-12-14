@@ -1,6 +1,6 @@
 # MeoW 消息通知
 
-MoviePilot V3 通知插件：把宿主的通知、媒体海报与工作流消息推送到 MeoW App，支持智能双布局图文卡片、推送历史、仪表板与 AI 智能体联动。
+把 MoviePilot V3 的通知、媒体海报与工作流消息推送到 MeoW App，支持富文本模板、智能双布局图文卡片、推送历史、仪表板与 AI 智能体联动。
 
 作者：[XIGUA](https://github.com/wangtao6616-gif)
 
@@ -17,6 +17,20 @@ https://github.com/wangtao6616-gif/MoviePilot-Plugins-XIGUA
 - 插件市场：在 MoviePilot 插件市场搜索「MeoW消息通知」安装。
 - 手动安装：把整个 `meowmsg` 目录放入宿主的 `app/plugins/` 后重载插件。
 
+## 富文本通知（v2.11.0）
+
+1. 在 MoviePilot v3.3.4 的通知模板中填写「富文本正文」，或导入[企业微信和 MeoW 双格式示例](../../examples/meowmsg/notification-templates.json)。示例包含资源下载、整理入库、订阅添加和订阅完成四个场景。导入前请备份已有的自定义模板。
+2. 喵呜保留默认「智能适配」即可。进入 MeoW 查看详情时显示模板里的封面、标题链接、表格和引用。锁屏和普通渠道仍可使用普通标题、正文。若只有富文本，插件会提取可读的纯文本。
+3. 使用旧的普通模板时，可将「消息排版模式」切换到「富文本优先」。如果正文至少有两行且每个非空行都是「字段：值」，喵呜会把它排成表格，不改动宿主模板。其余消息仍按智能适配处理。
+4. 勾选「保存后发送图文测试」可单独检查喵呜的表格和字号。MoviePilot 模板编辑器中的「发送测试到全部渠道」则会按宿主规则向所有符合条件的渠道试发。
+
+插件从 `NoticeMessage` 读取宿主已渲染的 `rich_message` 和 `rich_message_format`。自定义模板使用 HTML，业务消息兼容 Markdown。普通 `text` 中的标签始终作为文字处理。自定义普通正文且省略富文本时，MoviePilot v3.3.4 会清除原有富文本，建议同时保存两个字段。
+
+- 富文本采用通栏布局。第一张有效模板图片作为封面，不再附加重复海报。没有模板图片时使用消息配图。普通图文仍支持原位切图。
+- 支持加粗、斜体、删除线、列表、代码、链接、高亮、引用和合并单元格。表格适应卡片宽度，长文件名可折行。折叠引用直接展开，复选框转换为符号。仅保留允许的标签和属性，过滤脚本、自定义样式及非 HTTP(S) 地址。
+- 点击通知优先打开 MoviePilot 的详情地址。没有详情地址时可使用正文中的首个有效链接。正文内的链接保留各自的目标。
+- 消息包空间不足时，先精简样式和按钮，再压缩长段落、单元格。仍放不下时回到普通卡片或纯文本摘要。推送历史显示最终使用的版式。
+
 ## 配置项
 
 | 配置 | 默认值 | 说明 |
@@ -27,7 +41,7 @@ https://github.com/wangtao6616-gif/MoviePilot-Plugins-XIGUA
 | MeoW 服务器地址 | `https://api.chuckfang.com` | 自建服务可换成自己的地址 |
 | MeoW 昵称 | 空 | MeoW App 绑定的昵称，不支持包含斜杠 |
 | 接收的通知类型 | 全部 | 支持多选，留空接收全部。未标明类型的通知按「其它」筛选 |
-| 消息排版模式 | 智能适配 | 可选：智能适配（图文卡片 / 纯文原生）、强制 HTML 卡片、始终纯文本 |
+| 消息排版模式 | 智能适配 | 智能适配自动识别富文本、图文和纯文本。富文本优先还会转换普通字段表格。强制 HTML 卡片对无图普通消息也使用卡片。始终纯文本只发原生文字 |
 | 海报图文布局 | 智能双布局 | 自动将竖图放左侧、横图放上方，也可指定统一布局 |
 | 多图优先展示 | 海报优先 | 可选：海报优先、剧照/原图优先；主副图可在卡片内一键互换 |
 | 卡片宽度校准（vp） | `260` | 用于估算自动高度与字号，图文比例随通知正文的显示宽度变化 |
@@ -37,7 +51,7 @@ https://github.com/wangtao6616-gif/MoviePilot-Plugins-XIGUA
 
 ## 核心特性
 
-- 智能布局按主图比例选择「左图右文」或「上图下文」。无图、无按钮时默认发送原生纯文本。
+- 普通图文按主图比例选择「左图右文」或「上图下文」。无富文本、无图、无按钮时默认发送原生纯文本。
 - 探测图片比例时，插件使用 MoviePilot 的图片域名和非公网网段配置校验地址，检查 HTTPS 证书，最多读取 32 KiB，不跟随跳转。成功的比例缓存 1 小时，探测失败后 30 秒内不重复请求。校验未通过或读取失败时，保留图片地址，按海报或配图估算比例。
 - 竖版短消息会等比缩放海报，并将正文垂直居中。可用高度偏小时优先缩小海报。演员名单、长链接等内容排过海报底部后会使用整行宽度。
 - **锁屏净化**：去除 HTML 文档头等冗余标记，锁屏横幅只展示干净中文摘要与图标，进入 App 后渲染全端自适应卡片。
@@ -60,11 +74,24 @@ https://github.com/wangtao6616-gif/MoviePilot-Plugins-XIGUA
 | POST | `/api/v1/plugin/MeoWMsg/history/clear` | bear | 登记清空请求，等待二次确认 |
 | POST | `/api/v1/plugin/MeoWMsg/history/clear/confirm` | bear | 永久删除推送记录并重置统计和最近更新时间 |
 | POST | `/api/v1/plugin/MeoWMsg/history/clear/cancel` | bear | 取消尚未确认的清空请求 |
-| POST | `/api/v1/plugin/MeoWMsg/send` | bear | 使用当前配置发送一条图文或纯文本通知 |
+| POST | `/api/v1/plugin/MeoWMsg/send` | bear | 使用当前配置发送一条富文本、图文或纯文本通知 |
 
 `/history` 的新记录用 `ok=true` 标记已受理，用 `uncertain=true` 标记结果未确认。旧记录可能没有 `uncertain` 字段。`height` 单位为 px，纯文本为 0。
+
+工作流动作和 `/send` 都支持可选的 `rich_message` 与 `rich_message_format`，格式默认为 `markdown`。直接传已生成的内容，插件不执行 Jinja 模板。排版模式 `render_mode` 可填 `auto`、`rich`、`html` 或 `text`。
+
+```json
+{
+  "title": "入库完成",
+  "text": "已入库 2 个文件",
+  "rich_message_format": "html",
+  "rich_message": "<p><b>✅ 入库完成</b></p><table bordered compact><tr><th>文件</th><td>2 个</td></tr></table>"
+}
+```
 
 ## 相关链接
 
 - [MoviePilot V3 插件开发指南](https://github.com/jxxghp/MoviePilot-Plugins/blob/main/docs/Plugin_Development.md)
+- [MoviePilot 通知事件](https://github.com/jxxghp/MoviePilot-Plugins/blob/main/docs/faq/01-extend-notification-channel.md)
+- [MoviePilot 通知模板渲染规则](https://github.com/jxxghp/MoviePilot/blob/v3/app/application/messaging/template/render.py)
 - [MeoW 推送 API](https://www.chuckfang.com/MeoW/api_doc.html#methods)

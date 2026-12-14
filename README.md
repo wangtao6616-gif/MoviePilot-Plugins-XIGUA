@@ -13,8 +13,10 @@
 │   └── meowmsg/             # MeoW 消息通知
 │       ├── __init__.py      # 插件主类，目录名 = 类名小写
 │       ├── notice.py        # 通知内容构建
+│       ├── richtext.py      # 通知富文本清理、表格排版与纯文本回退
 │       ├── dashboard.py     # 首页推送概览和手机小组件指标
 │       └── README.md        # 插件使用说明
+├── examples/meowmsg/        # 企业微信和 MeoW 双格式通知模板
 ├── icons/                   # 插件图标
 └── scripts/
     ├── new_plugin.py        # 创建 V3 插件并登记到市场
@@ -81,5 +83,6 @@ V3 测试通过宿主的 `prepare_v3_backend` 加载本仓插件，使用临时 
 ## 相关链接
 
 - [MeoW 消息通知使用说明](plugins.v3/meowmsg/README.md)
+- [MoviePilot v3.3.4 企业微信和 MeoW 双格式通知模板](examples/meowmsg/notification-templates.json)
 - [MoviePilot V3 插件开发指南](https://github.com/jxxghp/MoviePilot-Plugins/blob/main/docs/Plugin_Development.md)
 - [MoviePilot 官方插件市场](https://github.com/jxxghp/MoviePilot-Plugins)
