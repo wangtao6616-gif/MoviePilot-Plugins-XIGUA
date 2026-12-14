@@ -100,7 +100,7 @@ class MeoWMsg(_PluginBase):
     plugin_name = "MeoW消息通知"
     plugin_desc = "将 MoviePilot V3 通知推送到 MeoW，支持富文本模板、海报自适应排版、双图切换、推送统计、工作流和智能体。"
     plugin_icon = "MeoW_A.png"
-    plugin_version = "2.12.0"
+    plugin_version = "2.13.0"
     plugin_author = "XIGUA"
     author_url = "https://github.com/wangtao6616-gif"
     plugin_config_prefix = "meowmsg_"
@@ -190,14 +190,15 @@ class MeoWMsg(_PluginBase):
                 "title": "MoviePilot 图文排版测试",
                 "rich_message_format": "html",
                 "rich_message": (
-                    "<p><b>WEB-DL 2160p · 2.8 GB</b></p>"
-                    "<table compact>"
-                    "<tr><th>类型</th><td>科幻电影</td></tr>"
+                    "<p><b>WEB-DL 2160p</b></p>"
+                    "<table bordered striped compact>"
+                    "<tr><th>类别</th><td>电视剧 · 国漫</td></tr>"
+                    "<tr><th>体量</th><td>2.8 GB · 1 个文件</td></tr>"
                     f"<tr><th>排版</th><td><code>{self._body_font_size} px</code> · 宽度 {self._rich_width}%</td></tr>"
                     "<tr><th>状态</th><td>已整理到媒体库</td></tr></table>"
                     "<details><summary>查看文件名</summary><p>MoviePilot.S01E01.2160p.WEB-DL.H265.mkv</p></details>"
                 ),
-                "text": f"详情字号：{self._body_font_size} px\n类型：科幻电影\n状态：已整理到媒体库",
+                "text": f"详情字号：{self._body_font_size} px\n类别：电视剧 · 国漫\n状态：已整理到媒体库",
                 "poster": self._icon_url,
                 "link": "#/plugins",
             },

@@ -22,6 +22,14 @@ _BLOCKS = frozenset("p pre li blockquote caption tr details summary footer".spli
 _MAX_SOURCE_LENGTH = 131072
 _MAX_NODES = 5000
 _MAX_DEPTH = 64
+_FIELD_LABELS = frozenset({
+    "站点", "做种", "做种数", "类别", "类型", "分类", "大小", "体量", "文件", "数量", "规格", "质量", "画质",
+    "格式", "促销", "剩余", "免费剩余", "发布", "发布时间", "评分", "音质", "艺人", "艺术家", "专辑", "状态",
+})
+_ACTIONS = {
+    "开始下载": "开始下载", "已入库": "已入库", "已订阅": "已添加订阅",
+    "已添加订阅": "已添加订阅", "订阅完成": "已完成订阅", "洗版完成": "已完成洗版",
+}
 
 
 def field_table(text: str) -> str:
@@ -42,6 +50,130 @@ def field_table(text: str) -> str:
 def line_width(line: str) -> float:
     """以半个字号为单位估宽，西文字母平均略宽于半个字号。"""
     return sum(1.1 if ch.isascii() else 2 for ch in line)
+
+
+def _same_heading(heading: str, title: str) -> bool:
+    """兼容宿主的「片名 已入库」和旧模板的「✅ 已入库｜片名」，保留不同集数和异常提示。"""
+    if heading == title:
+        return True
+    prefix, sep, name = heading.partition("｜")
+    action = _ACTIONS.get(prefix.lstrip("✅📌🎉✨⬇️ "))
+    if not (sep and action and title.endswith(" " + action)):
+        return False
+
+    # 两种模板可能分别输出 S01 E183 和 S01E183。
+    def normalize(value: str) -> str:
+        return re.sub(r"(S\d+) +(?=E\d)", r"\1", value.strip())
+
+    return normalize(name) == normalize(title[:-len(action)])
+
+
+def _prepare_fields(soup: BeautifulSoup, table: Tag, styled: bool) -> None:
+    """识别通知字段表。普通数据表、多级表头、合并单元格保持原结构。"""
+    if table.find(["table", "thead", "tfoot"]) or table.find(colspan=True) or table.find(rowspan=True):
+        return
+    rows = table.find_all("tr")
+    if not rows:
+        return
+    matrix = [row.find_all(["td", "th"], recursive=False) for row in rows]
+    for cells in matrix:
+        if len(cells) not in (2, 4):
+            return
+        for label, value in zip(cells[::2], cells[1::2]):
+            if value.name != "td":
+                return
+            if label.name == "th":
+                continue
+            key = label.get_text(strip=True)
+            if not key or label.find() or line_width(key) > 12:
+                return
+            if key not in _FIELD_LABELS and not (value.find("b") or (styled and len(cells) == 2)):
+                return
+    # 旧模板可能把「站点、值、类别、值」挤在同一行。校验整张表后再拆分。
+    for row, cells in zip(rows, matrix):
+        cells[0].name = "th"
+        if len(cells) == 4:
+            cells[2].name = "th"
+            following = soup.new_tag("tr")
+            following.extend(cells[2:])
+            row.insert_after(following)
+    # col 只由插件生成。测量时随实际可用宽度设置比例，不接受输入的宽度或样式。
+    col = soup.new_tag("col")
+    caption = table.find("caption", recursive=False)
+    if caption:
+        caption.insert_after(col)
+    else:
+        table.insert(0, col)
+
+
+def _trim_sources(tree: BeautifulSoup) -> bool:
+    """只移除模板页尾连续的资料站入口，保留演员、标签和普通链接。"""
+    changed = False
+    for footer in tree.find_all("footer"):
+        for link in reversed(footer.find_all("a", recursive=False)):
+            if link.get_text(strip=True) not in {"TMDB ↗", "豆瓣 ↗", "Bangumi ↗", "AniList ↗"}:
+                break
+            if any(s.get_text(strip=True) for s in link.next_siblings):
+                break
+            sep = link.previous_sibling
+            if isinstance(sep, NavigableString):
+                text = sep.rstrip(" ·｜|\n\t")
+                if text:
+                    sep.replace_with(text)
+                else:
+                    sep.extract()
+            link.decompose()
+            changed = True
+        if not footer.get_text(strip=True):
+            footer.decompose()
+    return changed
+
+
+def _portrait_tail(soup: BeautifulSoup, font_rem: float, side_width: float, poster_height: float) -> BeautifulSoup:
+    """把长段落移到海报下方。长字段表只在完整行之间拆分，保持原先阅读顺序。"""
+    below = BeautifulSoup("", "html.parser")
+    tail = soup.find(["footer", "blockquote", "details", "pre", "hr"], recursive=False)
+    if tail:
+        for item in [tail, *tail.next_siblings]:
+            below.append(item.extract())
+
+    table = soup.find("table", recursive=False)
+    if not table:
+        return below
+    _, head = _project(soup, font_rem, side_width)
+    col = table.find("col", recursive=False)
+    if col and head <= poster_height + font_rem:
+        return below
+
+    # 没有可安全拆分的行时只移动整张表，避免截断数据表或让海报右边完全空白。
+    has_intro = any(s.get_text(strip=True) for s in table.previous_siblings)
+    groups = table.find_all("tbody", recursive=False)
+    rows = table.find_all("tr", recursive=False)
+    if len(groups) == 1 and not rows:
+        rows = groups[0].find_all("tr", recursive=False)
+    elif groups:
+        rows = []
+    if col and rows and not table.find("caption"):
+        remaining = poster_height - (head - _project(table, font_rem, side_width)[1])
+        for index, row in enumerate(rows):
+            remaining -= _project(row, font_rem, side_width)[1]
+            if remaining < -font_rem and (index or has_intro):
+                if index:
+                    rest = soup.new_tag("table")
+                    rest.append(soup.new_tag("col"))
+                    if groups:
+                        rest.append(soup.new_tag("tbody"))
+                    (rest.tbody or rest).extend(rows[index:])
+                    table.insert_after(rest)
+                    table = rest
+                break
+        else:
+            return below
+    elif not has_intro:
+        return below
+    for item in reversed([table, *table.next_siblings]):
+        below.insert(0, item.extract())
+    return below
 
 
 @dataclass
@@ -67,7 +199,7 @@ class RichBody:
             rules.append("ol,ul{padding-left:1.5em}")
         if self.tags & {"a", "summary"}:
             rules.append("a,summary{color:#3968ad}")
-        if "details" in self.tags:
+        if "details" in self.tags and not compact:
             rules.append("summary{cursor:pointer}")
         if "footer" in self.tags and not compact:
             rules.append("footer{opacity:.75}")
@@ -79,13 +211,15 @@ class RichBody:
             rules.append("pre,code{font:inherit}")
         if "table" in self.tags:
             rules.append(
-                "table{font:inherit;color:inherit;width:100%;table-layout:fixed;border-spacing:0}"
-                "td,th{text-align:left;vertical-align:top;padding:.18em 0}"
+                "table{font:inherit;color:inherit;width:100%;table-layout:fixed;border-collapse:collapse}"
+                "td,th{border:1px solid #8494ad70;text-align:left;padding:.22em .45em;vertical-align:top}"
             )
             if "th" in self.tags:
-                rules.append("th:first-child{width:27%;font-weight:400;opacity:.72}")
+                rules.append("th{background:#7496c424;font-weight:500}")
             if not compact:
-                rules.append("tr+tr>*{border-top:1px solid #8883}")
+                rules.append("tr:nth-child(even){background:#8494ad12}")
+            if self.below.startswith("<table"):
+                rules.append(".r+table{margin-top:.3em}")
         if "blockquote" in self.tags:
             rules.append("blockquote{padding-left:.6em;border-left:.2em solid #5982ce}")
         return "".join(rules)
@@ -94,32 +228,56 @@ class RichBody:
         """竖海报旁仅放标题和短字段，以下内容恢复整行。高度只计超出海报的部分。"""
         if not poster_height:
             yield self
-            if len(self.text) <= 64:
+            if len(self.text) <= 32 and "footer" not in self.tags:
                 return
         soup = BeautifulSoup(self.markup, "html.parser")
-        below = BeautifulSoup("", "html.parser")
-        if poster_height:
-            tail = soup.find(["footer", "blockquote", "details", "pre", "hr"], recursive=False)
-            if tail:
-                for item in [tail, *tail.next_siblings]:
-                    below.append(item.extract())
-        for limit in (None, 560, 160, 64):
-            if limit is None:
-                if not poster_height:
-                    continue
-            else:
-                long_nodes = [s for tree in (soup, below) for s in tree.find_all(string=True) if len(s) > limit]
-                if not long_nodes:
-                    continue
-                for item in long_nodes:
-                    item.replace_with(item[:limit - 1].rstrip() + "…")
+        below = (_portrait_tail(soup, font_rem, side_width, poster_height)
+                 if poster_height else BeautifulSoup("", "html.parser"))
+        trees = (soup, below)
+
+        def measure() -> "RichBody":
             _, head_height = _project(soup, font_rem, side_width)
             _, tail_height = _project(below, font_rem)
-            yield replace(self, markup=str(soup), below=str(below),
-                          height=max(0, head_height - poster_height) + tail_height)
+            first = below.find(recursive=False)
+            if first and first.name == "table":
+                tail_height += .3 * font_rem
+            return replace(self, markup=str(soup).strip(), below=str(below).strip(),
+                           tags={t.name for tree in trees for t in tree.find_all()},
+                           height=max(0, head_height - poster_height) + tail_height)
+
+        if poster_height:
+            yield measure()
+        for limit in (560, 160, 64, 32):
+            if limit == 64:
+                # 只在已有主链接时移除次要资料站入口，先尝试保留较完整的警告和详情。
+                primary = self.cover_link or any(
+                    a["href"] == self.link and not a.find_parent("footer")
+                    for tree in trees for a in tree.find_all("a")
+                )
+                if primary and (_trim_sources(below) or _trim_sources(soup)):
+                    yield measure()
+            changed = False
+            for tree in trees:
+                if limit == 32:
+                    for bold in tree.find_all("b"):
+                        if bold.parent.name in ("td", "mark") and len(bold.parent.contents) == 1:
+                            bold.unwrap()
+                            changed = True
+                for item in tree.find_all(string=True):
+                    if len(item) > limit:
+                        # 「继续阅读」从前段的断句处接着显示，不能单独截短前段。
+                        if limit == 32 and item.parent.name == "blockquote":
+                            following = item.parent.find_next_sibling()
+                            if (following and following.name == "details" and following.summary
+                                    and following.summary.get_text(strip=True) == "继续阅读"):
+                                continue
+                        item.replace_with(item[:limit - 1].rstrip() + "…")
+                        changed = True
+            if changed:
+                yield measure()
 
 
-def _project(soup: BeautifulSoup, font_rem: float, width_rem: float = 100) -> tuple[str, float]:
+def _project(soup: Tag, font_rem: float, width_rem: float = 100) -> tuple[str, float]:
     """按实际栏宽、列表缩进与折叠状态测量，纯文保留折叠区的全部内容。"""
     lines = []
     current = []
@@ -154,6 +312,12 @@ def _project(soup: BeautifulSoup, font_rem: float, width_rem: float = 100) -> tu
             flush()
             height = visible_height
             return
+        if tag == "table":
+            col = node.find("col", recursive=False)
+            if col:
+                # 字段列预留左右内边距和边框。宽表不浪费空间，窄表至少留六成给值。
+                label = max((line_width(th.get_text(strip=True)) / 2 for th in node.find_all("th")), default=0)
+                col["width"] = f"{max(20, min(40, ceil(100 * (label + 1.25) / max(1, width))))}%"
         if tag == "tr":
             cells = node.find_all(["td", "th"], recursive=False)
             values = [" ".join(cell.stripped_strings) for cell in cells]
@@ -161,7 +325,11 @@ def _project(soup: BeautifulSoup, font_rem: float, width_rem: float = 100) -> tu
             columns = sum(spans) or 1
             fractions = [span / columns for span in spans]
             if len(cells) == 2 and cells[0].name == "th" and cells[1].name == "td":
-                fractions = [.27, .73]
+                table = node.find_parent("table")
+                col = table.find("col", recursive=False) if table else None
+                if col:
+                    first = int(col["width"][:-1]) / 100
+                    fractions = [first, 1 - first]
             rows = 1
             for cell, fraction in zip(cells, fractions):
                 parts = [""]
@@ -170,8 +338,8 @@ def _project(soup: BeautifulSoup, font_rem: float, width_rem: float = 100) -> tu
                         parts[-1] += child
                     elif child.name == "br":
                         parts.append("")
-                rows = max(rows, sum(wraps(" ".join(part.split()), width * fraction) for part in parts))
-            height += 1.45 * rows + .45
+                rows = max(rows, sum(wraps(" ".join(part.split()), width * fraction - 1) for part in parts))
+            height += 1.45 * rows + .54
             if any(values):
                 lines.append(" · ".join(values))
             return
@@ -199,20 +367,19 @@ def _project(soup: BeautifulSoup, font_rem: float, width_rem: float = 100) -> tu
     return "\n".join(lines).strip(), height * font_rem
 
 
-def _fold_quote(soup: BeautifulSoup, quote: Tag) -> bool:
+def _fold_quote(soup: BeautifulSoup, quote: Tag) -> None:
     """将旧模板带小标题的长引用改为原生折叠区。警告和短句留在首屏。"""
     if len(quote.get_text(strip=True)) <= 64 or quote.find("mark"):
-        return False
+        return
     header = quote.find(recursive=False)
     if not header or header.name != "b" or not header.get_text(strip=True):
-        return False
+        return
     divider = header.find_next_sibling()
     if not divider or divider.name != "br":
-        return False
+        return
     quote.name = "details"
     divider.decompose()
     header.wrap(soup.new_tag("summary"))
-    return True
 
 
 def parse_rich_text(
@@ -239,7 +406,7 @@ def parse_rich_text(
     cover = link = cover_link = ""
     heading = None
     quotes = []
-    tags = set()
+    tables = []
     # 先限定规模再处理树。禁用节点整棵丢弃，所有其他节点的属性均重新构造。
     nodes = list(soup.descendants)
     if len(nodes) > _MAX_NODES or any(sum(1 for _ in n.parents) > _MAX_DEPTH for n in nodes):
@@ -276,6 +443,8 @@ def parse_rich_text(
                 continue
             node["href"] = url
             link = link or url
+        elif name == "table":
+            tables.append((node, bool({"striped", "compact", "bordered"}.intersection(attrs))))
         elif name in ("td", "th"):
             for key in ("colspan", "rowspan"):
                 value = attrs.get(key, "")
@@ -292,15 +461,15 @@ def parse_rich_text(
             for child in list(node.contents):
                 bold.append(child)
             node.append(bold)
-        tags.add(node.name)
     for quote in quotes:
-        if _fold_quote(soup, quote):
-            tags.update(("details", "summary"))
+        _fold_quote(soup, quote)
+    for table, styled in tables:
+        _prepare_fields(soup, table, styled)
     text, height = _project(soup, font_rem)
     if not text and not cover:
         return None
-    # 只合并完全相同的首标题。保留其他渠道的原文及媒体链接。
-    if title and heading and soup.find(recursive=False) is heading and heading.get_text().strip() == title:
+    # 只合并内容一致的首标题。保留其他渠道的原文及媒体链接。
+    if title and heading and soup.find(recursive=False) is heading and _same_heading(heading.get_text().strip(), title):
         links = heading.find_all("a")
         if len(links) <= 1 and (cover or heading.find_next_sibling()):
             if links:
@@ -311,4 +480,4 @@ def parse_rich_text(
                     soup.append(links[0].extract())
             heading.decompose()
             _, height = _project(soup, font_rem)
-    return RichBody(str(soup).strip(), text, cover, link, height, tags, cover_link)
+    return RichBody(str(soup).strip(), text, cover, link, height, {t.name for t in soup.find_all()}, cover_link)

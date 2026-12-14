@@ -1,0 +1,94 @@
+{%- set _name = (title_year or '') | trim or (title or '') | trim or (name or '') | trim or '未命名媒体' -%}
+{%- set _music = type == '音乐' -%}
+{%- set _season = (season_fmt or '') | string | trim if not _music else '' -%}
+{%- set _episode = ('#' ~ track_number if track_number else '') if _music else (download_episodes or season_episode or '') | string | trim -%}
+{%- set _key = _name | lower | replace(' ', '') -%}
+{%- set _part = _episode | lower | replace(' ', '') -%}
+{%- set _season_key = _season | lower -%}
+{%- set _s = _season if _season_key not in _key and _season_key not in _part else '' -%}
+{%- set _e = '' if _part in _key else _episode[_season|length:] | trim if _season and _season_key in _key and _part[:_season|length] == _season_key else _episode -%}
+{%- set _ep = [_s, _e] | select | join(' ') -%}
+{%- set _status = '⬇️ 开始下载' -%}
+{%- macro _first(text, chars) -%}
+  {%- for i in range([text|length, 270]|min) if text[i] in chars -%}{{ i if loop.first else '' }}{%- endfor -%}
+{%- endmacro -%}
+{%- macro _picture(value) -%}
+  {%- set u = value | trim if value is string and value | length <= 2048 else '' -%}
+  {%- set start = 8 if u[:8] | lower == 'https://' else 7 if u[:7] | lower == 'http://' else 0 -%}
+  {%- set tail = u[start:] -%}
+  {%- set host = tail[:_first(tail, '/?#') | int(tail|length)] -%}
+  {%- set colon = _first(host, ':') -%}
+  {%- set port = host[colon|int+1:] if colon else '80' -%}
+  {%- set domain = host[:colon|int] if colon else host -%}
+  {%- set valid = start and host|length < 270 and domain and not (domain|lower|reject('in', 'abcdefghijklmnopqrstuvwxyz0123456789.-_')|list)
+      and not (port|reject('in', '0123456789')|list) and 0 < port|int < 65536
+      and '\\' not in u and '\x7f' not in u and not (u|select('lt', ' ')|list)
+      and not (u|map('trim')|reject|list) -%}
+  {{- u if valid else '' -}}
+{%- endmacro -%}
+{%- set _cover = (_picture(poster) or _picture(backdrop)) if _music else (_picture(backdrop) or _picture(poster)) -%}
+{%- set _mi = __mediainfo__ if __mediainfo__ is mapping else {} -%}
+{%- set _source = (_mi.get('media_source') or media_source or '') | lower -%}
+{%- set _id = _mi.get('media_id') or media_id or '' -%}
+{%- set _tm = (_mi.get('tmdb_id') or tmdbid or tmdb_id or (_id if _source in ['tmdb', 'themoviedb'] else '')) | int -%}
+{%- set _db = (_mi.get('douban_id') or doubanid or douban_id or (_id if _source == 'douban' else '')) | int -%}
+{%- set _bg = (_mi.get('bangumi_id') or bangumiid or bangumi_id or (_id if _source == 'bangumi' else '')) | int -%}
+{%- set _al = (_mi.get('anilist_id') or anilistid or anilist_id or (_id if _source == 'anilist' else '')) | int -%}
+{%- set _links = [] if _music else [
+  ('TMDB', 'https://www.themoviedb.org/' ~ ('movie/' if type == '电影' else 'tv/') ~ _tm) if _tm > 0 else none,
+  ('豆瓣', 'https://movie.douban.com/subject/' ~ _db) if _db > 0 else none,
+  ('Bangumi', 'https://bgm.tv/subject/' ~ _bg) if _bg > 0 else none,
+  ('AniList', 'https://anilist.co/anime/' ~ _al) if _al > 0 else none
+] | select | list -%}
+{%- set _category = [(type or '')|trim, (category or '')|trim] | select | unique | join(' · ') -%}
+{%- set _artist = (artist or '') | trim or (artists | select | join(' / ') if artists is sequence and artists is not string and artists is not mapping else artists if artists is string else '') or (album_artist or '') | trim -%}
+{%- set _album = (album or '') | string | trim -%}
+{%- set _album = '' if _music and _album | lower in [_name | lower, (title or '') | lower, (name or '') | lower] else _album -%}
+{%- set _spec = ((audio_specs or audio_format or resource_term or '') if _music else (resource_term or audio_specs or '')) | string | trim -%}
+{%- set _codec = '无损' if audio_lossless is sameas true else '有损' if audio_lossless is sameas false else '' -%}
+{%- set _spec = [_spec, _codec if _codec not in _spec else ''] | select | join(' · ') -%}
+{%- set _size = size if size and size != '0' else '' -%}
+{%- set _rate = (volume_factor or '') | string | trim -%}
+{%- set _promo = '' if _rate | lower in ['普通', '无', '未知', 'none', 'normal', '1x', '1.0', '1.0x', '标准'] else _rate -%}
+{%- set _hr = (hit_and_run or '') | string | trim | lower in ['是', 'true', '1', 'h&r'] -%}
+{%- set _seeds = seeders | string | trim if seeders is defined and seeders is not none else '' -%}
+{%- set _alerts = ['⚠️ H&R 提醒' if _hr else '', '无做种' if _seeds | int(-1) == 0 else ''] | select | list -%}
+{%- set _labels = labels | select | join(' / ') if labels is sequence and labels is not string and labels is not mapping else labels or '' -%}
+{%- set _seed = (torrent_title or '') | string | trim | truncate(140, true, '…') -%}
+{%- set _desc = (description or '') | string | replace('\r', '') | replace('\n', ' ') | trim | truncate(180, true, '…') -%}
+{%- set _credits = [('发布 ' ~ pubdate) if pubdate else '', _labels] | select | join(' · ') -%}
+{%- set _extra = [_seed, _desc if _desc != _seed else '', _credits] | select | list -%}
+{%- set _summary = '种子详情' -%}
+{%- set _rows = [
+  ('站点', (site_name or '') | trim), ('类别', _category), ('音质' if _music else '规格', _spec),
+  ('大小', _size), ('做种', _seeds), ('促销', _promo), ('剩余', (freedate or '') | trim),
+  ('艺人', _artist), ('专辑', _album)
+] -%}
+{%- set _fields = _rows | selectattr('1', 'defined') | rejectattr('1', 'none') | rejectattr('1', 'equalto', '') | list -%}
+{%- set _sections = [
+  'image' if _cover else '',
+  'title',
+  'alerts' if _alerts else '',
+  'fields' if _fields else '',
+  'details' if _extra else '',
+  'sources' if _links | length > 1 else ''
+] -%}
+{%- for part in _sections if part -%}
+{%- if part == 'image' -%}
+<img src="{{ _cover }}">
+{%- elif part == 'title' -%}
+<h4>{{ _status }}｜{% if _links %}<a href="{{ _links[0][1] }}">{{ _name }}</a>{% else %}{{ _name }}{% endif %}{{ ' ' ~ _ep if _ep else '' }}</h4>
+{%- elif part == 'alerts' -%}
+<p>{% for warning in _alerts %}{{ '' if loop.first else ' · ' }}<mark>{{ warning }}</mark>{% endfor %}</p>
+{%- elif part == 'fields' -%}
+<table bordered striped compact>
+{%- for label, value in _fields %}<tr><th>{{ label }}</th><td>{% if label == '促销' %}<mark>{{ value }}</mark>{% else %}{{ value }}{% endif %}</td></tr>{% endfor -%}
+</table>
+{%- elif part == 'details' -%}
+<details><summary>{{ _summary }}</summary>
+{%- for line in _extra %}<p>{{ line }}</p>{% endfor -%}
+</details>
+{%- elif part == 'sources' -%}
+<footer>{% for label, url in _links[1:] %}{{ '' if loop.first else ' · ' }}<a href="{{ url }}">{{ label }} ↗</a>{% endfor %}</footer>
+{%- endif -%}
+{%- endfor -%}

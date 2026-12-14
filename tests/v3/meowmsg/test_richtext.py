@@ -157,6 +157,12 @@ def test_long_template_shrinks_text_nodes_without_breaking_html_or_urls():
     assert "可读回退" in fallback.html and "<b>标签</b>" not in fallback.html
 
 
+def test_standalone_rich_templates_match_import_bundle():
+    templates = json.loads(_TEMPLATES.read_text(encoding="utf-8"))
+    standalone = {p.stem: p.read_text(encoding="utf-8") for p in (_TEMPLATES.parent / "rich-message").glob("*.txt")}
+    assert standalone == {scene: fields["rich_message"] for scene, fields in templates.items()}
+
+
 def test_all_example_templates_render_through_moviepilot():
     templates = json.loads(_TEMPLATES.read_text(encoding="utf-8"))
     assert validate_templates(templates) == templates
@@ -273,3 +279,125 @@ def test_template_intro_breaks_at_sentence_and_preserves_remaining_text():
     assert body.img["src"] == _POSTER and body.a["href"].endswith("subject/654321")
     assert body.blockquote.string == sentence and body.details.p.string == rest
     assert "★ 9.0 分" in body.get_text() and body.summary.string == "继续阅读"
+
+
+def test_pasted_poster_template_gives_the_value_more_room(probe):
+    probe.return_value = 2 / 3
+    source = (
+        f'<img src="{_POSTER}"><h4>✅ 已入库｜<a href="{_LINK}">信号 (2016)</a> S01E04</h4>'
+        '<p>电视剧 · 日韩剧 · <code>WEB-DL 2160p</code></p>'
+        '<table striped compact style="display:none"><col width="94%">'
+        '<tr><td width="80%">体量</td><td><b>234.0B · 1 个文件</b></td></tr></table>'
+    )
+    msg = _html(source, title="信号 (2016) S01E04 已入库")
+    card = notice.build_notice(msg, "整理", body_font_size=13)
+    page = BeautifulSoup(card.html, "html.parser")
+    table = page.select_one(".r .t table")
+    assert table.th.string == "体量" and table.td.b.string == "234.0B · 1 个文件"
+    assert len(table.select("col")) == 1 and 20 <= int(table.col["width"][:-1]) <= 30
+    assert not table.has_attr("style") and not table.th.has_attr("width")
+    assert "border:1px solid" in page.style.string and "th{background:" in page.style.string
+    assert "信号" not in page.select_one(".c").get_text() and "信号" in card.text
+    assert page.select_one(".r > a")["href"] == card.url == _LINK
+    assert page.base["target"] == "_blank"
+    # 旧模板的异常状态与宿主标题不同，不能被当成重复内容删除。
+    error = notice.build_notice({**msg, "rich_message": source.replace("✅ 已入库", "⚠️ 入库异常")}, "")
+    assert "入库异常" in BeautifulSoup(error.html, "html.parser").select_one(".c").get_text()
+
+
+def test_legacy_four_cell_fields_reflow_without_changing_data_tables():
+    source = (
+        "<h4>⬇️ 开始下载｜斗罗大陆Ⅱ绝世唐门 (2023) S01 E183</h4>"
+        "<table><tr><td>站点</td><td><b>观众</b></td><td>类别</td><td><b>电视剧 · 国漫</b></td></tr></table>"
+        "<table><thead><tr><th>一</th><th>二</th><th>三</th><th>四</th></tr></thead>"
+        "<tbody><tr><td>甲</td><td>乙</td><td>丙</td><td>丁</td></tr></tbody></table>"
+    )
+    card = notice.build_notice(_html(source, title="斗罗大陆Ⅱ绝世唐门 (2023) S01E183 开始下载"), "")
+    body = BeautifulSoup(card.html, "html.parser").select_one(".c")
+    assert "斗罗大陆" not in body.get_text()
+    fields, data = body.find_all("table")
+    assert [(r.th.string, r.td.string) for r in fields.find_all("tr")] == [("站点", "观众"), ("类别", "电视剧 · 国漫")]
+    assert not data.col and len(data.thead.find_all("th")) == len(data.tbody.find_all("td")) == 4
+
+
+@pytest.mark.parametrize("grouped", [True, False])
+def test_long_poster_table_splits_at_rows_and_remeasures_both_widths(probe, grouped):
+    probe.return_value = 2 / 3
+    rows = "".join(f"<tr><th>字段</th><td>内容 {i}</td></tr>" for i in range(8))
+    if grouped:
+        rows = f"<tbody>{rows}</tbody>"
+    msg = _html(f'<img src="{_POSTER}"><table>{rows}</table><details><summary>说明</summary>详情</details>')
+    card = notice.build_notice(msg, "", body_font_size=13)
+    body = BeautifulSoup(card.html, "html.parser").select_one(".c")
+    side = body.select_one(".t table")
+    wide = body.select_one(".r + table")
+    assert side and wide and body.select_one(".r + table + details")
+    assert bool(side.tbody) == bool(wide.tbody) == grouped
+    assert int(side.col["width"][:-1]) > int(wide.col["width"][:-1])
+    assert [v.string for v in body.select("td")] == [f"内容 {i}" for i in range(8)]
+    assert card.html_height < notice.build_notice(msg, "", body_font_size=17).html_height
+
+
+def test_rich_auto_height_scales_with_viewport_but_fixed_and_plain_stay_stable():
+    data = _html(f'<img src="{_COVER}"><table><tr><th>站点</th><td>观众</td></tr></table>')
+    heights = [notice.build_notice(data, "", rich_width=w).html_height for w in (70, 89, 100)]
+    assert heights[0] == pytest.approx(heights[2] * .70, abs=1)
+    assert heights[1] == pytest.approx(heights[2] * .89, abs=1)
+    assert notice.build_notice(data, "", rich_width=70, html_height=246).html_height == 246
+    plain = {"image": _COVER, "text": "普通通知"}
+    assert notice.build_notice(plain, "", rich_width=70).html_height == notice.build_notice(plain, "").html_height
+
+
+def _example(scene, **context):
+    template = json.loads(_TEMPLATES.read_text(encoding="utf-8"))[scene]
+    return render_content(Message(ctype=ContentType(scene)), NotificationTemplate(**template), context)
+
+
+@pytest.mark.parametrize("scene", ["downloadAdded", "organizeSuccess", "subscribeAdded", "subscribeComplete"])
+def test_music_templates_prefer_album_art_and_keep_track_and_artist(scene, probe):
+    probe.return_value = 1
+    msg = _example(scene, title="回声 #3", track_number=3, type="音乐", artist="", artists=["甲", "乙"],
+                   album="回声集", audio_lossless=True, audio_specs="FLAC 无损", tmdbid=123,
+                   poster=_POSTER, backdrop=_COVER, overview="甲 / 乙 - 回声集")
+    card = notice.build_notice(msg.model_dump(), "音乐")
+    body = BeautifulSoup(card.html, "html.parser").select_one(".c")
+    assert body.img["src"] == _POSTER and card.title.count("#3") == 1
+    assert "回声 #3" not in body.get_text() and body.get_text().count("无损") == 1
+    assert not body.a and not body.blockquote
+    fields = {r.th.string: r.td.string for r in body.select("tr")}
+    assert fields["艺人"] == "甲 / 乙" and fields["专辑"] == "回声集" and fields["音质"] == "FLAC 无损"
+
+
+def test_promotion_warning_and_completion_survive_template_rendering():
+    msg = _example("downloadAdded", title="剧集 S01", season_fmt="S01", download_episodes="S01E01",
+                   volume_factor="普通", hit_and_run="是", seeders="0", site_name="观众", size=0)
+    body = BeautifulSoup(msg.rich_message, "html.parser")
+    assert msg.title.count("S01") == 1 and msg.title == body.h4.get_text() and "E01" in msg.title
+    assert "促销" not in body.get_text() and "大小" not in body.get_text()
+    assert [m.string for m in body.select("mark")] == ["⚠️ H&R 提醒", "无做种"]
+    done = _example("subscribeComplete", title="午夜规则", msgstr="洗版", type="电视剧", vote_average="9.0",
+                    poster=_POSTER, backdrop="https://bad.example:wrong/1.jpg", tmdbid=123, douban_id=234)
+    body = BeautifulSoup(done.rich_message, "html.parser")
+    assert "洗版完成" in done.title and body.img["src"] == _POSTER
+    assert [r.th.string for r in body.select("tr")] == ["评分", "类别"]
+    assert [a["href"] for a in body.select("a")] == [
+        "https://www.themoviedb.org/tv/123", "https://movie.douban.com/subject/234",
+    ]
+
+
+def test_busy_organize_notice_keeps_warning_fields_and_primary_link_under_budget(probe):
+    probe.return_value = 2 / 3
+    msg = _example(
+        "organizeSuccess", title_year="信号 (2016)", type="电视剧", category="日韩剧", resource_term="WEB-DL 2160p",
+        total_size="234.0B", file_count=1, vote_average=8.3, season_episode="S01E04", poster=_POSTER,
+        err_msg="部分文件整理失败。" * 20, actors=["演员甲", "演员乙", "演员丙"], overview="很长的剧情介绍。" * 30,
+        __mediainfo__={"tmdb_id": 123456, "douban_id": 123456, "bangumi_id": 456789, "anilist_id": 345678},
+    )
+    card = notice.build_notice(msg.model_dump(), "整理", body_font_size=13)
+    assert card.layout == "rich" and next(card.delivery_tiers()) == "full"
+    page = BeautifulSoup(card.html, "html.parser")
+    assert "入库异常" in card.title and page.blockquote.mark.string == "处理异常"
+    assert "部分文件整理失败" in page.blockquote.get_text() and "演员甲" in page.footer.get_text()
+    assert page.select_one(".r a")["href"] == card.url == "https://www.themoviedb.org/tv/123456"
+    assert "border:1px solid" in page.style.string and "234.0B · 1 个文件" in page.get_text()
+    assert card.text == msg.text

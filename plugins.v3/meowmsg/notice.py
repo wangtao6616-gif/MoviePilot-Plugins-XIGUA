@@ -360,6 +360,7 @@ def estimate_html_height(
     fixed_height: int = 0,
     font_rem: float = _DEFAULT_FONT_REM,
     rich_height: float = 0,
+    rich_width: int | None = None,
 ) -> int:
     """按卡片实际使用的字号、正文、海报及按钮估算 MeoW htmlHeight。"""
     if fixed_height and fixed_height > 0:
@@ -367,8 +368,12 @@ def estimate_html_height(
 
     cw = max(180, min(500, int(card_width or DEFAULT_CARD_WIDTH)))
     body = _measure_body(layout, ratio, sections, font_rem)
-    # 给 WebView 的字体和换行差异留一行余量。副图沿用主视图分配到的高度。
-    total_height = 2 + body.height + rich_height + _actions_height_rem(action_labels) + font_rem * _LINE_HEIGHT
+    # 富文本的字号、海报和间距都按可见宽度换算成 vw，高度也要按同一比例换算。
+    total_height = 2 + body.height + rich_height + _actions_height_rem(action_labels)
+    if rich_width is not None:
+        total_height = (total_height + font_rem * .8) * normalize_rich_width(rich_width) / 100
+    else:
+        total_height += font_rem * _LINE_HEIGHT
     return max(32, ceil(total_height * cw / 100))
 
 
@@ -391,7 +396,7 @@ def _build_css(
     def size(value: float) -> str:
         return f"{value * rich_width / 100:.4g}vw" if rich else f"{value:.4g}rem"
 
-    bounds = f"width:{rich_width}%;word-break:break-word;" if rich else ""
+    bounds = f"width:{rich_width}%;" if rich else ""
     rules = [
         "html{overflow-x:hidden}" if rich else "html{font-size:1vw}",
         "body{margin:0;font-size:0;line-height:0;color:transparent}",
@@ -440,7 +445,7 @@ def _build_css(
             "border-radius:3rem;display:block;margin-bottom:2rem}"
         )
     dark = ".c{color:#eee}" + (".k{background:#32285a;color:#d6ccff}" if action_labels else "")
-    if rich and rich.tags & {"a", "summary"} and not compact:
+    if rich and rich.tags & {"a", "summary"}:
         dark += "a,summary{color:#95bcff}"
     rules.append(f"@media(prefers-color-scheme:dark){{{dark}}}")
     return "".join(rules)
@@ -520,6 +525,9 @@ def render_html(
     )
     preview = _lockscreen_preview(preview_text, has_picture=bool(picture))
     viewport = '<meta name=viewport content="width=device-width,initial-scale=1">' if rich else ""
+    if rich and (rich.cover_link or "a" in rich.tags or buttons):
+        # 向支持新窗口的客户端请求单独打开链接，避免在卡片内直接加载整个详情页。
+        viewport += "<base target=_blank>"
     return f"{preview}{viewport}<style>{css}</style><div class=c>{content}</div>"
 
 
@@ -869,6 +877,7 @@ def build_notice(
             fixed_height=html_height,
             font_rem=font_rem,
             rich_height=rich_height,
+            rich_width=rich_width if final_layout == "rich" else None,
         )
         if picture:
             mini_layout = layout
