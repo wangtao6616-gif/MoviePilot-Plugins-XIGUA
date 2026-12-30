@@ -26,7 +26,8 @@
       and not (u|map('trim')|reject|list) -%}
   {{- u if valid else '' -}}
 {%- endmacro -%}
-{%- set _cover = (_picture(poster) or _picture(backdrop)) if _music else (_picture(backdrop) or _picture(poster)) -%}
+{%- set _season_cover = _picture(season_poster) if type == '电视剧' and season_poster and season_poster != poster and '-' not in _season else '' -%}
+{%- set _cover = (_picture(poster) or _picture(backdrop)) if _music else (_season_cover or _picture(backdrop) or _picture(poster)) -%}
 {%- set _mi = __mediainfo__ if __mediainfo__ is mapping else {} -%}
 {%- set _source = (_mi.get('media_source') or media_source or '') | lower -%}
 {%- set _id = _mi.get('media_id') or media_id or '' -%}
@@ -49,32 +50,37 @@
 {%- set _spec = [_spec, _codec if _codec not in _spec else ''] | select | join(' · ') -%}
 {%- set _vote = (vote_average or 0) | float(0) -%}
 {%- set _score = ('★ ' ~ (_vote | round(1)) ~ ' 分') if 0 < _vote <= 10 else '' -%}
-{%- set _cast = (actors | select | join(' · ') if actors is sequence and actors is not string and actors is not mapping else actors or '') | string | replace('、 ', ' · ') | replace('、', ' · ') | trim | truncate(56, true, '…') -%}
+{%- set _season_cast = (season_actors | trim if season_actors is string else season_actors) if type == '电视剧' and '-' not in (season_fmt or '') | string else '' -%}
+{%- set _actors = _season_cast or actors -%}
+{%- set _cast = (_actors | select | join(' · ') if _actors is sequence and _actors is not string and _actors is not mapping else _actors or '') | string | replace('、 ', ' · ') | replace('、', ' · ') | trim | truncate(56, true, '…') -%}
 {%- set _intro = (overview or '') | string | replace('\r', '') | replace('\n', ' ') | trim | truncate(180, true, '…') -%}
 {%- set _intro = '' if _music and _intro in [_artist, album, _name, ([_artist, album] | select | join(' - '))] else _intro -%}
 {%- set _long = _intro | length > 64 -%}
-{%- set _stop -%}
-  {%- for i in range(60, 24, -1) if _long and _intro[i-1] in '。！？；' -%}{{ i if loop.first else '' }}{%- endfor -%}
-{%- endset -%}
-{%- set _pause -%}
-  {%- for i in range(56, 28, -1) if _long and _intro[i-1] in '，, ' -%}{{ i if loop.first else '' }}{%- endfor -%}
-{%- endset -%}
+{%- macro _breakpoint(start, floor, chars) -%}
+  {%- for i in range(start, floor, -1) if _long and _intro[i-1] in chars -%}{{ i if loop.first else '' }}{%- endfor -%}
+{%- endmacro -%}
+{%- set _stop = _breakpoint(60, 24, '。！？；') -%}
+{%- set _pause = _breakpoint(56, 28, '，, ') -%}
 {%- set _cut = (_stop or _pause or 54) | int -%}
 {%- set _short = _intro[:_cut] if _long and _stop else _intro[:_cut] ~ '…' if _long else _intro -%}
 {%- set _extra = [_intro[_cut:] | trim] if _long else [] -%}
 {%- set _summary = '继续阅读' -%}
 {%- set _error = (err_msg or '') | string | trim | truncate(240, true, '…') -%}
+{%- set _versions = version_details | select('mapping') | selectattr('term') | list
+    if version_details is sequence and version_details is not string and version_details is not mapping else [] -%}
+{%- set _versions = _versions if _versions | length > 1 else [] -%}
 {%- set _count = (file_count ~ ' 个文件') if file_count is defined and file_count is not none and file_count != '' else '' -%}
 {%- set _volume = [total_size or '', _count] | select | join(' · ') -%}
 {%- set _rows = [
-  ('类别', _category), ('音质' if _music else '规格', _spec), ('体量', _volume),
+  ('合计', _volume if _versions else ''),
+  ('类别', _category), ('音质' if _music else '规格', '' if _versions else _spec), ('体量', '' if _versions else _volume),
   ('评分', _score), ('艺人', _artist), ('专辑', _album)
 ] -%}
 {%- set _fields = _rows | selectattr('1', 'defined') | rejectattr('1', 'none') | rejectattr('1', 'equalto', '') | list -%}
 {%- set _sections = [
   'image' if _cover else '',
   'title',
-  'fields' if _fields else '',
+  'fields' if _fields or _versions else '',
   'error' if _error else '',
   'cast' if _cast else '',
   'intro' if _short else '',
@@ -88,6 +94,7 @@
 <h4>{{ _status }}｜{% if _links %}<a href="{{ _links[0][1] }}">{{ _name }}</a>{% else %}{{ _name }}{% endif %}{{ ' ' ~ _ep if _ep else '' }}</h4>
 {%- elif part == 'fields' -%}
 <table bordered striped compact>
+{%- for v in _versions %}<tr><th>版本{{ loop.index }}</th><td>{{ [v.term, v.size or '', v.file_count ~ ' 个文件' if v.file_count is integer else ''] | select | join(' · ') }}</td></tr>{% endfor -%}
 {%- for label, value in _fields %}<tr><th>{{ label }}</th><td>{% if label == '评分' and _vote >= 8 %}<mark>{{ value }}</mark>{% else %}{{ value }}{% endif %}</td></tr>{% endfor -%}
 </table>
 {%- elif part == 'error' -%}

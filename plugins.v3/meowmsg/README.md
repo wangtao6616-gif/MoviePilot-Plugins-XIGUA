@@ -4,7 +4,16 @@
 
 作者：[XIGUA](https://github.com/wangtao6616-gif)
 
-## 仓库地址变更（v2.8.1）
+## 从旧版升级到 v2.14.0
+
+本版按 [MoviePilot v3.4.1](https://github.com/jxxghp/MoviePilot/releases/tag/v3.4.1) 适配，保留 v3.3.4 的普通通知和富文本模板支持。升级后请留意以下变化。
+
+- **接口权限收紧**。查询、清理推送记录和主动发送均要求系统管理员身份。智能体推送默认仅管理员可调用。插件市场授权等级保持为 1。
+- **转发范围收紧**。旧开关「同时转发定向通知」沿用原配置，现在只额外接收指定渠道的普通通知。指定用户、私聊、交互回复、任务结果和审批回执始终跳过。未标明消息类型的通知按「插件」筛选，明确标为「其它」的通知不受影响。
+- **自动转发默认跟随全局发送时段**。如需保持全天转发，请在「转发范围与权限」关闭这一项。时段外的事件会跳过，不排队补发。手动测试、插件 API、工作流和智能体主动发送不受此开关影响。
+- 新版通知模板需要单独导入。保留现有模板也能使用权限设置、结构化通知和新版推送记录。
+
+## 仓库地址
 
 MeoW 后续版本通过 `MoviePilot-Plugins-XIGUA` 发布。如果 MoviePilot 的插件市场仓库列表里还有 `wangtao6616-gif/MoviePilot-Plugins-MeoW`，请将这一项替换为下方地址，保存后刷新市场。已使用新地址的用户可直接更新。
 
@@ -17,10 +26,27 @@ https://github.com/wangtao6616-gif/MoviePilot-Plugins-XIGUA
 - 插件市场：在 MoviePilot 插件市场搜索「MeoW消息通知」安装。
 - 手动安装：把整个 `meowmsg` 目录放入宿主的 `app/plugins/` 后重载插件。
 
-## 富文本通知（v2.13.0）
+## 转发范围与权限
 
-1. 在 MoviePilot v3.3.4 中先导出已有的通知模板，再导入[手机分栏版双格式模板](../../examples/meowmsg/notification-templates.json)。整包包含四个场景的标题、普通正文和富文本。想保留原有标题和其他渠道的普通正文时，只替换相应场景的富文本字段。更新插件不会覆盖已保存的模板。
-2. 插件选择「智能适配」或「富文本优先」，海报图文布局选择「智能双布局」，HTML 固定高度填 `0`。MeoW App 使用原生 HTML 显示富文本，普通渠道继续使用普通标题和正文。若只有富文本，插件会提取可读的纯文本。
+MeoW 向本实例绑定的一个昵称推送。按[官方扩展指南](https://github.com/jxxghp/MoviePilot-Plugins/blob/main/docs/faq/01-extend-notification-channel.md)监听 `NoticeMessage`，不重复转发宿主的准备、排队或投递结果事件。普通插件不能注册成宿主原生渠道，MoviePilot 内置连接的逐条投递规则不直接控制 MeoW。详见[渠道扩展 SDK](https://github.com/jxxghp/MoviePilot/blob/v3/docs/channel-sdk.md)。
+
+| 入口 | 默认行为 | 可调整范围 |
+| --- | --- | --- |
+| 自动转发 | 接收符合条件的普通通知 | 可按消息类型筛选，可额外接收指定渠道的普通通知 |
+| 智能体 | 仅系统管理员或渠道管理员可调用 | 可关闭。支持渠道能力校验的版本可选「管理员及已授权的渠道成员」，由宿主在调用时复核 `agent_chat` 权限 |
+| 新增授权申请提醒 | 关闭 | 宿主提供 `ChannelAuthorizationRequested` 事件时可开启。只提醒新登记、待审批的申请，忽略重复申请。按「插件」类型及全局时段筛选，MeoW 分类为「渠道授权」 |
+| 插件 API | 系统管理员 | 不向普通用户或渠道内部凭据开放 |
+
+**开放智能体前请确认接收人。** 获授权的成员可以向同一个固定昵称发送内容。授权不会让成员改收件人、查询历史或清空记录。旧宿主缺少能力校验时会自动限制为仅管理员。修改配置后，已载入旧配置的工具需要重新加载。
+
+授权提醒只包含固定提示和可识别的平台名称，不发送申请人昵称、账号 ID 或关联码。请到 MoviePilot「配置 → 消息 & 交互 → 渠道授权」审批。MeoW 不代为批准、拒绝或变更权限。
+
+自动转发同时检查事件外层和嵌套消息。管理员和全员通知也可能包含 `targets`。对带业务归属的订阅、下载等消息，插件根据通知范围和设备目标排除个人副本。混合范围下无法辨认收件人的副本会跳过。分身有独立的配置链接、清理接口和智能体工具名。
+
+## 富文本通知
+
+1. 在 MoviePilot「消息 & 交互」的通知模板中先导出备份，再导入[手机分栏版双格式模板](../../examples/meowmsg/notification-templates.json)。整包包含四个场景的标题、普通正文和富文本。想保留原有标题和其他渠道的普通正文时，只替换相应场景的富文本字段。
+2. 插件选择「智能适配」或「富文本优先」，海报图文布局选择「智能双布局」，固定高度填 `0`。MeoW App 使用原生 HTML 显示富文本，普通渠道继续使用普通标题和正文。若只有富文本，插件会提取可读的纯文本。
 3. 使用旧的普通模板时，可将「消息排版模式」切换到「富文本优先」。如果正文至少有两行且每个非空行都是「字段：值」，喵呜会把它排成表格，不改动宿主模板。其余消息仍按智能适配处理。
 4. 勾选「保存后发送图文测试」可单独检查喵呜的表格和字号。MoviePilot 模板编辑器中的「发送测试到全部渠道」则会按宿主规则向所有符合条件的渠道试发。
 
@@ -31,15 +57,17 @@ https://github.com/wangtao6616-gif/MoviePilot-Plugins-XIGUA
 | 单独复制富文本 | 主要字段 | 其他内容 |
 | --- | --- | --- |
 | [资源下载](../../examples/meowmsg/rich-message/downloadAdded.txt) | 站点、类别、规格、大小、做种、促销、剩余时间 | H&R 和无做种提醒放在表格前。种子名、副标题、发布时间和标签收在「种子详情」中 |
-| [整理入库](../../examples/meowmsg/rich-message/organizeSuccess.txt) | 类别、规格、体量、评分 | 体量合并显示大小和文件数。整理出错时标题改为「入库异常」，错误原因直接显示 |
+| [整理入库](../../examples/meowmsg/rich-message/organizeSuccess.txt) | 类别、规格、体量、评分 | 多版本按画质列出大小和文件数，另列合计。整理出错时标题改为「入库异常」，错误原因直接显示 |
 | [添加订阅](../../examples/meowmsg/rich-message/subscribeAdded.txt) | 评分、类别、规格 | 显示主演和简介。长简介优先在句末收起，点「继续阅读」展开 |
 | [订阅完成](../../examples/meowmsg/rich-message/subscribeComplete.txt) | 评分、类别、规格 | 区分订阅完成和洗版完成，保留演职员信息和简介 |
 
-空字段会跳过。音乐优先使用专辑封面，显示曲号、音质、艺人和专辑。影视作品优先用横图，主链接优先使用 TMDB，其余可用的豆瓣、Bangumi、AniList 链接放在页尾。图片地址需为有效的 HTTP(S) 地址，模板支持常规域名和 IPv4，可带端口。
+单季电视剧优先使用当前季的独立海报，入库和订阅优先显示季演员。引用 `season_actors` 时，宿主可能按需查询 TMDB。多季、电影或缺少新字段时沿用原有横图和演员信息。音乐优先使用专辑封面，显示曲号、音质、艺人和专辑。主链接优先使用 TMDB，其余可用的豆瓣、Bangumi、AniList 链接放在页尾。图片地址需为有效的 HTTP(S) 地址，模板支持常规域名和 IPv4，可带端口。
 
 ### 排版与兼容
 
 插件从 `NoticeMessage` 读取宿主已渲染的 `rich_message` 和 `rich_message_format`。自定义模板使用 HTML，业务消息兼容 Markdown。普通 `text` 中的标签始终作为文字处理。自定义普通正文且省略富文本时，MoviePilot v3.3.4 会清除原有富文本，建议同时保存两个字段。
+
+没有有效富文本模板时，插件可直接显示 MoviePilot 的 `rich_content` 结构化通知。短字段排成表格，`full_width` 字段单独显示，`collapsed` 段落可以展开。保留可用的网页链接与页脚。锁屏、纯文本和超限摘要优先采用宿主提供的普通正文，缺少正文时再从结构化内容提取。
 
 - 第一张有效模板图片作为封面。横图在上方，竖海报与短字段并排，演员、简介和折叠详情在下方占整行。没有模板图片时使用消息配图。普通图文仍支持原位切图。
 - 表格带网格线和底色。建议每行使用 `<tr><th>字段</th><td>值</td></tr>`，字段列按文字长度和可用宽度占 20%–40%。旧模板的成对字段也会分栏，一行两组的短字段拆为两行。多列表头和合并单元格保留原有结构。长字段表可从完整行之间断开，在竖海报下方继续显示。
@@ -54,19 +82,22 @@ https://github.com/wangtao6616-gif/MoviePilot-Plugins-XIGUA
 | 配置 | 默认值 | 说明 |
 | --- | --- | --- |
 | 启用插件 | 关闭 | 开启后才处理通知事件 |
-| 同时转发定向通知 | 关闭 | 转发指定其他渠道/用户的普通通知，私聊消息仍留原渠道 |
+| 转发指定渠道的普通通知 | 关闭 | 兼容旧配置 `include_directed`。指定用户和交互消息仍留在原渠道 |
+| 跟随全局发送时段 | 开启 | 支持多个时段、跨午夜和起止分钟。未设时段时全天转发 |
+| 智能体推送权限 | 仅管理员 | 可关闭，支持授权校验的宿主还可开放给有对话权限的渠道成员 |
+| 新增授权申请提醒 | 关闭 | 仅在宿主支持授权申请事件时显示 |
 | 保存后发送图文测试 | 关闭 | 保存后立即推送一条测试卡片并自动复位 |
 | MeoW 服务器地址 | `https://api.chuckfang.com` | 自建服务可换成自己的地址 |
 | MeoW 昵称 | 空 | MeoW App 绑定的昵称，不支持包含斜杠 |
-| 接收的通知类型 | 全部 | 支持多选，留空接收全部。未标明类型的通知按「其它」筛选 |
+| 接收的通知类型 | 全部 | 支持多选，留空接收全部。未标明类型的通知按「插件」筛选 |
 | 消息排版模式 | 智能适配 | 智能适配自动识别富文本、图文和纯文本。富文本优先还会转换普通字段表格。强制 HTML 卡片对无图普通消息也使用卡片。始终纯文本只发原生文字 |
 | 海报图文布局 | 智能双布局 | 自动将竖图放左侧、横图放上方，也可指定统一布局 |
 | 多图优先展示 | 海报优先 | 可选：海报优先、剧照/原图优先；主副图可在卡片内一键互换 |
 | 富文本宽度（%） | `89` | 只影响富文本。默认留出右侧链接图标的空间，范围 70–100。右侧仍有截字可调低，留白太多可调高 |
-| 卡片宽度校准（vp） | `260` | 用于估算自动高度与字号，图文比例随通知正文的显示宽度变化 |
+| 卡片宽度（vp） | `260` | 用于估算自动高度与字号，图文比例随通知正文的显示宽度变化 |
 | 详情正文字号（px） | `11` | 图文卡片按校准宽度显示 9–20 px，可按 1 px 微调。极简保图卡片也使用此字号。锁屏和原生纯文本跟随设备设置 |
-| HTML 固定高度（px） | `0` | 填 `0` 时按主图、正文与按钮估算高度。富文本还按可见宽度、每栏换行和折叠状态调整。正数指定固定高度 |
-| 通知图标 URL（可选） | MoviePilot 图标 | 留空使用 MoviePilot 官方 PNG 图标 |
+| 固定高度（px） | `0` | 填 `0` 时按主图、正文与按钮估算高度。富文本还按可见宽度、每栏换行和折叠状态调整。正数指定固定高度 |
+| 通知图标 URL（可选） | 跟随来源 | 留空或保留旧版默认地址时，优先用消息的 HTTP(S) 图标。没有可用地址或遇到 `site:`、`plugin:` 引用时回退 MoviePilot 图标。建议用 216×216 的 PNG |
 
 ## 核心特性
 
@@ -87,13 +118,15 @@ https://github.com/wangtao6616-gif/MoviePilot-Plugins-XIGUA
 
 ## 插件 API
 
+所有接口沿用宿主 `bear` 验证，并额外校验系统管理员身份。未登录返回 401，普通账号返回 403。分身调用时将路径中的 `MeoWMsg` 换为对应实例 ID。
+
 | 方法 | 路径 | 权限 | 用途 |
 | --- | --- | --- | --- |
-| GET | `/api/v1/plugin/MeoWMsg/history` | bear | 查询运行状态、推送统计与最近 30 条推送记录 |
-| POST | `/api/v1/plugin/MeoWMsg/history/clear` | bear | 登记清空请求，等待二次确认 |
-| POST | `/api/v1/plugin/MeoWMsg/history/clear/confirm` | bear | 永久删除推送记录并重置统计和最近更新时间 |
-| POST | `/api/v1/plugin/MeoWMsg/history/clear/cancel` | bear | 取消尚未确认的清空请求 |
-| POST | `/api/v1/plugin/MeoWMsg/send` | bear | 使用当前配置发送一条富文本、图文或纯文本通知 |
+| GET | `/api/v1/plugin/MeoWMsg/history` | 系统管理员 | 查询运行状态、推送统计与最近 30 条推送记录 |
+| POST | `/api/v1/plugin/MeoWMsg/history/clear` | 系统管理员 | 登记清空请求，等待二次确认 |
+| POST | `/api/v1/plugin/MeoWMsg/history/clear/confirm` | 系统管理员 | 永久删除推送记录并重置统计和最近更新时间 |
+| POST | `/api/v1/plugin/MeoWMsg/history/clear/cancel` | 系统管理员 | 取消尚未确认的清空请求 |
+| POST | `/api/v1/plugin/MeoWMsg/send` | 系统管理员 | 使用当前配置发送一条富文本、图文或纯文本通知 |
 
 `/history` 的新记录用 `ok=true` 标记已受理，用 `uncertain=true` 标记结果未确认。旧记录可能没有 `uncertain` 字段。`height` 单位为 px，纯文本为 0。
 
@@ -112,5 +145,7 @@ https://github.com/wangtao6616-gif/MoviePilot-Plugins-XIGUA
 
 - [MoviePilot V3 插件开发指南](https://github.com/jxxghp/MoviePilot-Plugins/blob/main/docs/Plugin_Development.md)
 - [MoviePilot 通知事件](https://github.com/jxxghp/MoviePilot-Plugins/blob/main/docs/faq/01-extend-notification-channel.md)
+- [通知投递与渠道授权事件](https://github.com/jxxghp/MoviePilot-Plugins/blob/main/docs/faq/24-notification-authorization-events.md)
+- [智能体插件工具与渠道能力](https://github.com/jxxghp/MoviePilot/pull/8084)
 - [MoviePilot 通知模板渲染规则](https://github.com/jxxghp/MoviePilot/blob/v3/app/application/messaging/template/render.py)
 - [MeoW 推送 API](https://www.chuckfang.com/MeoW/api_doc.html#methods)

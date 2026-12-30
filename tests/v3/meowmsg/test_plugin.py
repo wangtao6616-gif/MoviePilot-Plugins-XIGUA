@@ -10,8 +10,13 @@ from typing import Any
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
-
-from app.plugins.meowmsg import MeoWMsg, MeoWSendRequest, dashboard, endpoint, message_type
+from app.plugins.meowmsg import (
+    MeoWMsg,
+    MeoWSendRequest,
+    dashboard,
+    endpoint,
+    message_type,
+)
 from app.plugins.meowmsg.notice import (
     Notice,
     build_notice,
@@ -26,7 +31,9 @@ from app.sdk.plugin import PluginChain
 
 def _make_plugin() -> MeoWMsg:
     """构造不依赖宿主生命周期的插件实例。"""
-    return object.__new__(MeoWMsg)
+    plugin = object.__new__(MeoWMsg)
+    plugin.systemconfig = {}
+    return plugin
 
 
 def _png_header(width: int, height: int) -> bytes:
@@ -38,7 +45,7 @@ def test_plugin_metadata() -> None:
     """插件元数据应与市场索引保持一致。"""
     plugin = _make_plugin()
     assert plugin.plugin_name == "MeoW消息通知"
-    assert plugin.plugin_version == "2.13.0"
+    assert plugin.plugin_version == "2.14.0"
     assert plugin.plugin_author == "XIGUA"
     assert plugin.author_url == "https://github.com/wangtao6616-gif"
     assert plugin.plugin_icon == "MeoW_A.png"
@@ -423,7 +430,7 @@ def test_dashboard_overview_empty_and_layout_contract() -> None:
     assert {"未就绪", "暂无推送记录", "开启「保存后发送图文测试」可验证推送。"} <= {
         node.get("text") for node in nodes
     }
-    assert any(node.get("props", {}).get("href") == "#/plugins" for node in nodes)
+    assert any(node.get("props", {}).get("href") == "#/plugins?tab=installed&id=MeoWMsg" for node in nodes)
     for rule in (
         ".dashboard-grid-content-measure", ".is-measuring-content", "block-size: auto !important",
         ".is-manual-height .meow-dash", "max-block-size: 360px", "max-block-size: none",
@@ -463,10 +470,12 @@ def test_dashboard_history_marks_card_formats_and_escapes_dynamic_text() -> None
                for node in nodes)
     props_text = json.dumps([node.get("props", {}) for node in nodes], ensure_ascii=False)
     texts = [node.get("text", "") for node in nodes]
-    for value in (unsafe_title, unsafe_category, unsafe_detail, unsafe_nickname):
+    for value in (unsafe_title, unsafe_category, unsafe_detail):
         assert any(value in text for text in texts)
         assert value not in props_text
-    assert f"meow.example · @{unsafe_nickname}" in texts
+    assert "meow.example · 已绑定昵称" in texts
+    assert unsafe_nickname not in json.dumps(elements, ensure_ascii=False)
+    assert unsafe_nickname not in json.dumps(plugin.get_page(), ensure_ascii=False)
     assert "强制卡片 · 宽度 300vp · 字号 14px" in texts
     assert "强制左图右文 · 14px" in texts
 
@@ -893,13 +902,21 @@ def test_event_filters_untyped_and_private_notices(monkeypatch) -> None:
     send({"title": "已下载", "type": MessageType.Download})
     assert deliver.call_args.args[1] == MessageType.Download.value
 
-    plugin.init_plugin({**config, "include_directed": True, "msgtypes": ["其它"]})
+    plugin.init_plugin({**config, "include_directed": True, "msgtypes": ["插件"]})
     deliver.reset_mock()
     send({"title": "私聊", "private_delivery": True})
     send({"message": Message(title="私聊", private_delivery=True)})
     send({"title": "其它类型", "type": MessageType.Download})
+    send({"title": "显式其它", "type": MessageType.Other})
+    send({"message": Message(title="指定用户", userid=7)})
     deliver.assert_not_called()
-    send({"message": Message(title="无类型", userid=7)})
+    send({"message": Message(title="无类型")})
+    assert deliver.call_args.args[1] == "插件"
+    plugin.init_plugin({**config, "msgtypes": ["其它"]})
+    deliver.reset_mock()
+    send({"title": "无类型"})
+    deliver.assert_not_called()
+    send({"title": "显式其它", "type": MessageType.Other})
     assert deliver.call_args.args[1] == "其它"
 
 

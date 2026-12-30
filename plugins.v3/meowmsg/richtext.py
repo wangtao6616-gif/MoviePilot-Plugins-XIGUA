@@ -79,7 +79,7 @@ def _prepare_fields(soup: BeautifulSoup, table: Tag, styled: bool) -> None:
     for cells in matrix:
         if len(cells) not in (2, 4):
             return
-        for label, value in zip(cells[::2], cells[1::2]):
+        for label, value in zip(cells[::2], cells[1::2], strict=True):
             if value.name != "td":
                 return
             if label.name == "th":
@@ -90,7 +90,7 @@ def _prepare_fields(soup: BeautifulSoup, table: Tag, styled: bool) -> None:
             if key not in _FIELD_LABELS and not (value.find("b") or (styled and len(cells) == 2)):
                 return
     # 旧模板可能把「站点、值、类别、值」挤在同一行。校验整张表后再拆分。
-    for row, cells in zip(rows, matrix):
+    for row, cells in zip(rows, matrix, strict=True):
         cells[0].name = "th"
         if len(cells) == 4:
             cells[2].name = "th"
@@ -331,7 +331,7 @@ def _project(soup: Tag, font_rem: float, width_rem: float = 100) -> tuple[str, f
                     first = int(col["width"][:-1]) / 100
                     fractions = [first, 1 - first]
             rows = 1
-            for cell, fraction in zip(cells, fractions):
+            for cell, fraction in zip(cells, fractions, strict=True):
                 parts = [""]
                 for child in cell.descendants:
                     if isinstance(child, NavigableString):

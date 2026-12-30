@@ -309,6 +309,7 @@ _CATEGORY_VISUALS = (
     (("下载",), "mdi-download-circle-outline", "success"),
     (("工作流",), "mdi-lightning-bolt-outline", "success"),
     (("智能体",), "mdi-robot-outline", "info"),
+    (("渠道授权",), "mdi-shield-account-outline", "warning"),
     (("插件",), "mdi-puzzle-outline", "primary"),
 )
 
@@ -428,7 +429,7 @@ def _history_entry(item: Mapping[str, Any], now: datetime, *, in_popover: bool =
     if item.get("height"):
         mode = f"{mode} ({item['height']}px)"
     icon, tone = _category_visual(category)
-    status_tone = "success" if ok else "error"
+    status_tone = "success" if ok else "warning" if item.get("uncertain") else "error"
     status = [_node("span", f"meow-pill meow-tone-{status_tone}", text=status_label(item))]
     if expandable:
         status.append(_node("VIcon", "meow-chevron", icon="mdi-chevron-down", size=14))
@@ -457,18 +458,18 @@ def _history_entry(item: Mapping[str, Any], now: datetime, *, in_popover: bool =
     ])
 
 
-def _empty_state() -> dict:
+def _empty_state(config_link: str) -> dict:
     return _node("div", "meow-empty", content=[
         _node("VIcon", icon="mdi-bell-sleep-outline", size=20),
         _node("div", text="暂无推送记录"),
         _node("p", text="开启「保存后发送图文测试」可验证推送。"),
-        _node("a", "dashboard-grid-no-drag", text="前往配置", href="#/plugins"),
+        _node("a", "dashboard-grid-no-drag", text="前往配置", href=config_link),
     ])
 
 
 def _history_popover(
     pop_id: str, history: Sequence[Mapping[str, Any]], now: datetime, *,
-    limit: int, node_summary: str, config_summary: str, last_time: str,
+    limit: int, node_summary: str, config_summary: str, last_time: str, config_link: str,
 ) -> dict:
     heading_id = f"{pop_id}-title"
     header = _node("header", "meow-pop-head", content=[
@@ -491,7 +492,7 @@ def _history_popover(
     rows = [_history_entry(item, now, in_popover=True) for item in history]
     body = [
         _node("div", "meow-filters", content=filters, role="group", **{"aria-label": "筛选推送记录"}),
-        _node("div", "meow-pop-list", content=rows or [_empty_state()]),
+        _node("div", "meow-pop-list", content=rows or [_empty_state(config_link)]),
     ]
     if rows:
         body.append(_node("p", "meow-filter-empty meow-empty", text="没有符合条件的记录"))
@@ -507,11 +508,12 @@ def _history_popover(
 
 def build_overview_dashboard(
     stats: Mapping[str, Any], history: Sequence[Mapping[str, Any]], *,
-    pop_id: str, ready: bool, title: str, icon: str, server_label: str, nickname: str, render_mode: str,
+    pop_id: str, ready: bool, title: str, icon: str, server_label: str, bound: bool,
+    config_link: str, render_mode: str,
     layout_mode: str, card_width: int, body_font_size: int, history_limit: int,
 ) -> list[dict]:
     now = datetime.now()
-    subtitle = f"{server_label} · @{nickname}" if nickname else f"{server_label} · 未绑定昵称"
+    subtitle = f"{server_label} · 已绑定昵称" if bound else f"{server_label} · 未绑定昵称"
     config_summary = "始终纯文本"
     if render_mode != "text":
         mode = {"html": "强制卡片", "rich": "富文本优先"}.get(render_mode, "智能适配")
@@ -528,7 +530,7 @@ def build_overview_dashboard(
         _node("button", "meow-btn meow-btn-primary meow-open dashboard-grid-no-drag",
               text=f"全部 ({len(history)})", type="button", popovertarget=pop_id, popovertargetaction="show",
               **{"aria-label": "查看全部推送记录"}),
-        _node("a", "meow-btn meow-config dashboard-grid-no-drag", href="#/plugins", content=[
+        _node("a", "meow-btn meow-config dashboard-grid-no-drag", href=config_link, content=[
             _node("VIcon", icon="mdi-cog-outline", size=15),
             _node("span", "meow-config-text", text="配置"),
         ], **{"aria-label": "前往插件管理"}),
@@ -545,7 +547,7 @@ def build_overview_dashboard(
     ])
     feed = _node("div", "meow-feed", content=[
         _history_entry(item, now) for item in history[:15]
-    ] if history else [_empty_state()])
+    ] if history else [_empty_state(config_link)])
     body = _node("div", "meow-body", tabindex=0, role="region", content=[
         _node("div", "meow-body-content", content=[kpis, feed], **{"data-layout-size-source": "true"}),
     ], **{"aria-label": "推送指标和最近动态"})
@@ -554,6 +556,6 @@ def build_overview_dashboard(
         _node("div", "meow-dash dashboard-grid-fill dashboard-work-card", content=[header, body]),
         _history_popover(
             pop_id, history, now, limit=history_limit, node_summary=subtitle,
-            config_summary=config_summary, last_time=stats["last_time"],
+            config_summary=config_summary, last_time=stats["last_time"], config_link=config_link,
         ),
     ]

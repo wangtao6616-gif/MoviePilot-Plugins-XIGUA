@@ -6,13 +6,12 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from bs4 import BeautifulSoup
-
 from app.application.messaging.template.render import render_content, validate_templates
 from app.plugins.meowmsg import notice
 from app.schemas.message import Message
 from app.schemas.notification import NotificationTemplate
 from app.schemas.types import ContentType
+from bs4 import BeautifulSoup
 
 _TEMPLATES = Path(__file__).resolve().parents[3] / "examples/meowmsg/notification-templates.json"
 _COVER = "https://image.tmdb.org/t/p/original/backdrop.jpg?a=1&b=2"
@@ -129,6 +128,68 @@ def test_legacy_structured_blocks_and_plain_html_escaping():
     assert notice.build_notice(data, "", render_mode="rich").text == "▸ 站点\n<b>完成</b>"
     card = notice.build_notice(data, "", render_mode="html")
     assert "&lt;b&gt;完成&lt;/b&gt;" in card.html
+
+
+def test_structured_notification_keeps_order_full_width_and_escaped_plain_values(probe):
+    probe.return_value = 2 / 3
+    content = {
+        "title": "站点签到",
+        "fields": [{"label": "站点", "value": "A & B"}, {"label": "提醒", "value": "下次\n再试", "full_width": True}],
+        "links": [{"label": "查看 <原文>", "url": _LINK}],
+        "blocks": [{"title": "详情", "text": "<img src=x>\n第二行", "collapsed": True}],
+        "footer": "来源 <b>日志</b>",
+    }
+    card = notice.build_notice({"rich_content": content, "poster": _POSTER}, "插件")
+    assert card.title == "站点签到" and card.url == _LINK and card.layout == "rich"
+    soup = BeautifulSoup(card.html, "html.parser").select_one(".c")
+    assert soup.select_one(".r th").text == "站点" and soup.td.text == "A & B"
+    assert soup.select_one(".r + blockquote").get_text("|") == "提醒|下次|再试"
+    assert soup.a["href"] == _LINK and soup.a.text == "查看 <原文>"
+    assert soup.details.summary.text == "详情" and not soup.details.has_attr("open")
+    assert not soup.details.img and "<img src=x>" in soup.details.text
+    assert soup.select_one("details + footer").text == "来源 <b>日志</b>"
+    assert "站点：A & B\n提醒：下次\n再试" in card.text and _LINK in card.text
+    assert "第二行" in card.text and card.text.endswith(content["footer"])
+    assert card.payload(tier="compact")[0]["msg"].startswith(card.text)
+
+
+def test_structured_content_uses_host_plain_fallback_and_explicit_rich_override():
+    data = {
+        "text": "宿主摘要",
+        "rich_content": {"fields": [{"label": "签到", "value": "成功"}],
+                         "links": [{"url": _LINK}], "footer": "来源"},
+    }
+    card = notice.build_notice(data, "插件")
+    assert card.text == data["text"] and card.html.startswith(data["text"])
+    assert "宿主摘要" not in card.html.split("</style>")[1] and "<td>成功</td>" in card.html
+    plain = notice.build_notice(data, "插件", render_mode="text")
+    assert plain.url == _LINK and plain.text == data["text"] and not plain.html
+    custom = notice.build_notice(_html("<b>自定义模板</b>", **data), "插件")
+    assert "自定义模板" in custom.html and "签到" not in custom.html and not custom.url
+
+
+def test_structured_links_require_safe_absolute_urls_and_keep_explicit_jump_target():
+    invalid = ["javascript:alert(1)", "/private", "https://name@host/", "https://host:0/",
+               "https://host/a b", "https://host:65536/", "https://host/\n"]
+    content = {
+        "fields": [None, {}],
+        "links": [{"label": "无效", "url": url} for url in invalid] + [{"label": "详情", "url": _LINK}],
+        "blocks": [{"text": "无标题段落", "collapsed": True}],
+    }
+    card = notice.build_notice({"rich_content": content, "link": "https://example.org/"}, "插件")
+    assert card.url == "https://example.org/" and "无效" not in card.text and "无效" not in card.html
+    assert "<summary>查看详情</summary>无标题段落" in card.html and "无标题段落" in card.text
+    assert _LINK in card.text and card.html.count("<a ") == 1
+
+
+def test_structured_collapsed_body_changes_height_and_fits_budget():
+    data = {"rich_content": {"blocks": [{"title": "详情", "text": "很长的文字" * 1000, "collapsed": True}]}}
+    short = notice.build_notice(data, "插件")
+    assert short.layout == "rich" and "…</details>" in short.html and next(short.delivery_tiers()) == "full"
+    data["rich_content"]["blocks"][0]["collapsed"] = False
+    data["rich_content"]["footer"] = "结束"
+    expanded = notice.build_notice(data, "插件")
+    assert expanded.html_height > short.html_height and "<details>" not in expanded.html
 
 
 def test_height_tracks_actual_rich_rows_and_font():

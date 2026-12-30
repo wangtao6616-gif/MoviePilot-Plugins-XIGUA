@@ -26,7 +26,8 @@
       and not (u|map('trim')|reject|list) -%}
   {{- u if valid else '' -}}
 {%- endmacro -%}
-{%- set _cover = (_picture(poster) or _picture(backdrop)) if _music else (_picture(backdrop) or _picture(poster)) -%}
+{%- set _season_cover = _picture(season_poster) if type == '电视剧' and season_poster and season_poster != poster and '-' not in _season else '' -%}
+{%- set _cover = (_picture(poster) or _picture(backdrop)) if _music else (_season_cover or _picture(backdrop) or _picture(poster)) -%}
 {%- set _mi = __mediainfo__ if __mediainfo__ is mapping else {} -%}
 {%- set _source = (_mi.get('media_source') or media_source or '') | lower -%}
 {%- set _id = _mi.get('media_id') or media_id or '' -%}

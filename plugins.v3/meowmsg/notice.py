@@ -711,6 +711,81 @@ def _fit_rich_to_budget(
     return "", [], 0
 
 
+def _structured_body(content: Mapping, title: str) -> tuple[str, list[tuple[str, str]], str]:
+    """按宿主的字段、链接、段落、页脚顺序生成手机卡片和无标记的文字回退。"""
+    def items(key: str) -> Iterator[Mapping]:
+        values = content.get(key)
+        if isinstance(values, (list, tuple)):
+            for item in values:
+                yield as_mapping(item)
+
+    def literal(value: str) -> str:
+        return escape(value, quote=False).replace("\n", "<br>")
+
+    sections: list[tuple[str, str]] = []
+    parts: list[str] = []
+    subtitle = clean(content.get("title"))
+    if subtitle and subtitle != title:
+        sections.append((subtitle, ""))
+        parts.append(f"<p><b>{literal(subtitle)}</b></p>")
+
+    # 沿用小屏上一行一个字段的布局。整行字段独立成段，竖海报时移至海报下方。
+    fields = []
+    rows = []
+    for field in items("fields"):
+        label, value = clean(field.get("label")), clean(field.get("value"))
+        if not label and not value:
+            continue
+        fields.append(f"{label}：{value}" if label and value else label or value)
+        if field.get("full_width") or not (label and value):
+            if rows:
+                parts.append("<table>" + "".join(rows) + "</table>")
+                rows.clear()
+            heading = f"<b>{literal(label)}</b>" if label else ""
+            parts.append(f"<blockquote>{heading}{'<br>' if label and value else ''}{literal(value)}</blockquote>")
+        else:
+            rows.append(f"<tr><th>{literal(label)}</th><td>{literal(value)}</td></tr>")
+    if rows:
+        parts.append("<table>" + "".join(rows) + "</table>")
+    if fields:
+        sections.append(("", "\n".join(fields)))
+
+    links = []
+    primary = ""
+    for link in items("links"):
+        # NotificationLink 仅接受绝对地址，不能把本地路径或带凭据的链接补全后外发。
+        url = web_url(link.get("url"))
+        if not url or url != link.get("url") or any(c.isspace() for c in url) or urlsplit(url).port == 0:
+            continue
+        primary = primary or url
+        label = clean(link.get("label")) or url
+        links.append(f'<a href="{escape(url)}">{literal(label)}</a>')
+        sections.append(("", f"{label}：{url}" if label != url else url))
+    if links:
+        parts.append("<p>" + " · ".join(links) + "</p>")
+
+    footer = clean(content.get("footer"))
+    extended = bool(fields or links or footer)
+    for block in items("blocks"):
+        heading, text = clean(block.get("title")), clean(block.get("text"))
+        if not heading and not text:
+            continue
+        sections.append((heading, text))
+        if block.get("collapsed") and text:
+            extended = True
+            parts.append(f"<details><summary>{literal(heading) or '查看详情'}</summary>{literal(text)}</details>")
+        else:
+            lines = [f"<b>{literal(heading)}</b>"] if heading else []
+            if text:
+                lines.append(literal(text))
+            parts.append("<p>" + "<br>".join(lines) + "</p>")
+    if footer:
+        sections.append(("", footer))
+        parts.append(f"<footer>{literal(footer)}</footer>")
+    # 旧版只有普通段落时保留原先的自动纯文本、双图与段落排版。
+    return "".join(parts) if extended else "", sections, primary
+
+
 def build_notice(
     data: Mapping,
     category: str,
@@ -739,13 +814,15 @@ def build_notice(
         source, fmt, resolve=lambda url: web_url(url, relative=True), font_rem=font_rem, title=title,
     )
     sections: list[tuple[str, str]] = []
-    if clean(structured.get("title")) and clean(structured["title"]) != title:
-        sections.append((clean(structured["title"]), ""))
-    for block in structured.get("blocks") or []:
-        item = as_mapping(block)
-        heading, content = clean(item.get("title")), clean(item.get("text"))
-        if heading or content:
-            sections.append((heading, content))
+    structured_link = ""
+    if structured and not template:
+        markup, sections, structured_link = _structured_body(structured, title)
+        if markup:
+            if mode != "text":
+                template = parse_rich_text(markup, "html", resolve=web_url, font_rem=font_rem, title=title)
+            if plain:
+                # text 是宿主指定的纯文本，避免将宿主生成的相同字段和段落重复展示。
+                sections = [("", plain)]
 
     if not any(content for _, content in sections):
         fallback = plain or (template.text if template else "")
@@ -796,7 +873,7 @@ def build_notice(
         extra_label = "切换海报" if other_kind == "poster" else "切换配图"
         extra_image = (extra_label, other)
 
-    link = web_url(data.get("link"), relative=True) or (template.link if template else "")
+    link = web_url(data.get("link"), relative=True) or (template.link if template else structured_link)
     buttons: list[tuple[str, str]] = []
     for row in data.get("buttons") or []:
         if not isinstance(row, (list, tuple)):

@@ -4,29 +4,37 @@ import asyncio
 from collections.abc import Mapping
 from datetime import datetime
 from threading import Lock
-from typing import Any, Optional, Type
+from typing import Any, ClassVar
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
-
 from app.schemas import Response
-from app.schemas.types import EventType, MessageType
+from app.schemas.types import (
+    EventType,
+    MessageType,
+    NotificationChannel,
+    SystemConfigKey,
+)
 from app.schemas.workflow import ActionContext
+from app.sdk import plugin as plugin_sdk
 from app.sdk import scheduler
-from app.sdk.config import settings
 from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
 from app.sdk.network import RequestUtils
 from app.sdk.plugin import _PluginBase
+from fastapi import Depends
+from pydantic import BaseModel, Field
 
-from .dashboard import build_overview_dashboard, build_overview_metrics, day_count, status_label
+from .dashboard import (
+    build_overview_dashboard,
+    build_overview_metrics,
+    day_count,
+    status_label,
+)
 from .notice import (
     DEFAULT_BODY_FONT_SIZE,
     DEFAULT_CARD_WIDTH,
     DEFAULT_RICH_WIDTH,
-    MAX_BODY_FONT_SIZE,
-    MIN_BODY_FONT_SIZE,
     MP_ICON,
     RENDER_MODES,
     Notice,
@@ -37,9 +45,12 @@ from .notice import (
     normalize_rich_width,
     web_url,
 )
+from .policy import allows_event, allows_owner, enabled, in_send_window, require_admin
+from .views import build_form, history_entry
 
 DEFAULT_SERVER = "https://api.chuckfang.com"
-PLUGIN_REPO_URL = "https://github.com/wangtao6616-gif/MoviePilot-Plugins-XIGUA"
+AGENT_SCOPES_SUPPORTED = "agent_chat" in getattr(plugin_sdk, "PLUGIN_AGENT_CHANNEL_SCOPES", ())
+REQUEST_EVENT = getattr(EventType, "ChannelAuthorizationRequested", None)
 OVERVIEW_KEY = "overview"
 OVERVIEW_NAME = "MeoW 推送概览"
 OVERVIEW_TITLE = "MeoW 消息通知"
@@ -74,9 +85,9 @@ class MeoWNoticeInput(BaseModel):
 
     title: str = Field(..., description="通知标题，简明概括内容")
     text: str = Field(..., description="通知正文内容")
-    image: Optional[str] = Field(default="", description="可选，公网可访问的图片或海报 URL")
-    link: Optional[str] = Field(default="", description="可选，点击通知后的跳转链接或 MoviePilot 相对路由")
-    category: Optional[str] = Field(default="智能体", description="可选，MeoW 分类名（最多 10 个字）")
+    image: str | None = Field(default="", description="可选，公网可访问的图片或海报 URL")
+    link: str | None = Field(default="", description="可选，点击通知后的跳转链接或 MoviePilot 相对路由")
+    category: str | None = Field(default="智能体", description="可选，MeoW 分类名（最多 10 个字）")
 
 
 class MeoWSendRequest(BaseModel):
@@ -98,9 +109,9 @@ class MeoWMsg(_PluginBase):
     """将 MoviePilot V3 通知、工作流与 AI 智能体消息推送到 MeoW。"""
 
     plugin_name = "MeoW消息通知"
-    plugin_desc = "将 MoviePilot V3 通知推送到 MeoW，支持富文本模板、海报自适应排版、双图切换、推送统计、工作流和智能体。"
+    plugin_desc = "将 MoviePilot V3 通知推送到 MeoW，支持结构化卡片、富文本模板、海报自适应、发送时段、推送统计、工作流和智能体授权。"
     plugin_icon = "MeoW_A.png"
-    plugin_version = "2.13.0"
+    plugin_version = "2.14.0"
     plugin_author = "XIGUA"
     author_url = "https://github.com/wangtao6616-gif"
     plugin_config_prefix = "meowmsg_"
@@ -113,6 +124,10 @@ class MeoWMsg(_PluginBase):
     _endpoint = ""
     _msgtypes = frozenset()
     _include_directed = False
+    _follow_send_time = True
+    _notify_requests = False
+    _agent_access = "admin"
+    _config_revision = 0
     _render_mode = "auto"
     _layout_mode = "auto"
     _image_priority = "poster"
@@ -129,7 +144,8 @@ class MeoWMsg(_PluginBase):
         """重新读取当前实例配置，保留旧版配置字段兼容性。"""
         self.stop_service()
         config = config or {}
-        self._enabled = bool(config.get("enabled"))
+        self._config_revision += 1
+        self._enabled = enabled(config.get("enabled"))
         self._server = clean(config.get("server")) or DEFAULT_SERVER
         self._nickname = clean(config.get("nickname"))
         self._endpoint = endpoint(self._server, self._nickname)
@@ -138,7 +154,13 @@ class MeoWMsg(_PluginBase):
         if isinstance(selected, str):
             selected = [selected]
         self._msgtypes = frozenset(message_type(value)[0] for value in selected)
-        self._include_directed = bool(config.get("include_directed"))
+        self._include_directed = enabled(config.get("include_directed"))
+        self._follow_send_time = enabled(config.get("follow_send_time", True))
+        self._notify_requests = REQUEST_EVENT is not None and enabled(config.get("notify_requests"))
+        access = clean(config.get("agent_access"))
+        self._agent_access = access if access in ("admin", "off", "agent_chat") else "admin"
+        if self._agent_access == "agent_chat" and not AGENT_SCOPES_SUPPORTED:
+            self._agent_access = "admin"
 
         mode = clean(config.get("render_mode")) or "auto"
         self._render_mode = mode if mode in RENDER_MODES else "auto"
@@ -166,7 +188,7 @@ class MeoWMsg(_PluginBase):
         if self._enabled and not self._endpoint:
             logger.warning("MeoW 未就绪，请检查服务器地址和昵称")
 
-        if config.get("onlyonce"):
+        if enabled(config.get("onlyonce")):
             if self.update_config({**config, "onlyonce": False}) is False:
                 logger.warning("MeoW 测试开关复位失败，请重新保存配置")
                 return
@@ -200,7 +222,7 @@ class MeoWMsg(_PluginBase):
                 ),
                 "text": f"详情字号：{self._body_font_size} px\n类别：电视剧 · 国漫\n状态：已整理到媒体库",
                 "poster": self._icon_url,
-                "link": "#/plugins",
+                "link": self._config_link(),
             },
             "插件",
         )
@@ -209,332 +231,14 @@ class MeoWMsg(_PluginBase):
         """启用且已配置有效接收地址时就绪。"""
         return self._enabled and bool(self._endpoint)
 
+    def _config_link(self) -> str:
+        return f"#/plugins?tab=installed&id={self.__class__.__name__}"
+
     # ------------------------------------------------------------------
     # 配置表单（Vuetify 标准栅格排版）
     # ------------------------------------------------------------------
     def get_form(self) -> tuple[list, dict]:
-        """返回分栏清爽的 Vuetify 配置表单。"""
-        return [
-            {
-                "component": "VForm",
-                "content": [
-                    {
-                        "component": "VRow",
-                        "content": [
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VSwitch",
-                                        "props": {
-                                            "model": "enabled",
-                                            "label": "启用插件",
-                                            "color": "primary",
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VSwitch",
-                                        "props": {
-                                            "model": "include_directed",
-                                            "label": "同时转发定向通知",
-                                            "hint": "转发指定其他渠道/用户的普通通知，私聊消息仍留原渠道",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VSwitch",
-                                        "props": {
-                                            "model": "onlyonce",
-                                            "label": "保存后发送图文测试",
-                                            "hint": "保存后立即推送测试卡片并自动复位",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "server",
-                                            "label": "MeoW 服务器地址",
-                                            "placeholder": DEFAULT_SERVER,
-                                            "hint": "官方服务默认 https://api.chuckfang.com",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "nickname",
-                                            "label": "MeoW 昵称",
-                                            "placeholder": "填写 MeoW App 绑定昵称",
-                                            "hint": "不支持包含斜杠 /",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12},
-                                "content": [
-                                    {
-                                        "component": "VSelect",
-                                        "props": {
-                                            "model": "msgtypes",
-                                            "label": "接收的通知类型（留空接收全部）",
-                                            "hint": "未标明类型的通知按「其它」筛选",
-                                            "persistent-hint": True,
-                                            "multiple": True,
-                                            "chips": True,
-                                            "closable-chips": True,
-                                            "clearable": True,
-                                            "items": [
-                                                {"title": item.value, "value": item.name}
-                                                for item in MessageType
-                                            ],
-                                        },
-                                    }
-                                ],
-                            }
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VSelect",
-                                        "props": {
-                                            "model": "render_mode",
-                                            "label": "消息排版模式",
-                                            "items": [
-                                                {"title": "智能适配（富文本 / 图文 / 纯文本）", "value": "auto"},
-                                                {"title": "富文本优先（普通字段转表格）", "value": "rich"},
-                                                {"title": "强制 HTML 卡片", "value": "html"},
-                                                {"title": "始终纯文本（原生自适应）", "value": "text"},
-                                            ],
-                                            "hint": "通过 MeoW 原生 HTML 显示富文本。富文本优先还会把普通字段排成表格。",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VSelect",
-                                        "props": {
-                                            "model": "layout_mode",
-                                            "label": "海报图文布局",
-                                            "items": [
-                                                {"title": "智能双布局（竖图在左 / 横图在上）", "value": "auto"},
-                                                {"title": "统一左图右文（影院紧凑卡片）", "value": "portrait"},
-                                                {"title": "统一上图下文（宽幅海报卡片）", "value": "landscape"},
-                                            ],
-                                            "hint": "自动探测图片真实宽高比选择最佳版式",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VSelect",
-                                        "props": {
-                                            "model": "image_priority",
-                                            "label": "多图优先展示",
-                                            "items": [
-                                                {"title": "海报优先（副图支持原位切换）", "value": "poster"},
-                                                {"title": "剧照/原图优先（副图支持原位切换）", "value": "image"},
-                                            ],
-                                            "hint": "同时存在海报和剧照时主图与副图一键互换",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "body_font_size",
-                                            "label": "详情正文字号（px）",
-                                            "type": "number",
-                                            "min": MIN_BODY_FONT_SIZE,
-                                            "max": MAX_BODY_FONT_SIZE,
-                                            "step": 1,
-                                            "placeholder": str(DEFAULT_BODY_FONT_SIZE),
-                                            "hint": (
-                                                f"{MIN_BODY_FONT_SIZE}–{MAX_BODY_FONT_SIZE} px，默认 {DEFAULT_BODY_FONT_SIZE}。"
-                                                "应用于 MeoW 图文卡片。"
-                                            ),
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "card_width",
-                                            "label": "卡片宽度校准（vp）",
-                                            "type": "number",
-                                            "placeholder": str(DEFAULT_CARD_WIDTH),
-                                            "hint": "用于估算自动高度与字号。默认 260，右边显示不全请调低富文本宽度。",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "rich_width",
-                                            "label": "富文本宽度（%）",
-                                            "type": "number",
-                                            "min": 70,
-                                            "max": 100,
-                                            "step": 1,
-                                            "placeholder": str(DEFAULT_RICH_WIDTH),
-                                            "hint": "默认 89%，为右侧链接图标留出空间。留白较多时可调到 95–100%。",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "html_height",
-                                            "label": "HTML 固定高度（px）",
-                                            "type": "number",
-                                            "placeholder": "0",
-                                            "hint": "填 0 按主图、正文和按钮估算高度，切图时副图等比缩放",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "icon_url",
-                                            "label": "通知图标 URL（可选）",
-                                            "placeholder": MP_ICON,
-                                            "hint": "留空默认使用 MoviePilot 官方 PNG 图标",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12},
-                                "content": [
-                                    {
-                                        "component": "VAlert",
-                                        "props": {
-                                            "type": "info",
-                                            "variant": "tonal",
-                                            "text": (
-                                                "富文本优先使用模板封面，竖图默认放在短字段左侧，横图放在上方。可勾选「保存后发送图文测试」查看效果。"
-                                                "锁屏摘要和原生纯文本的字号由设备控制。"
-                                            ),
-                                        },
-                                    }
-                                ],
-                            }
-                        ],
-                    },
-                ],
-            }
-        ], {
-            "enabled": False,
-            "server": DEFAULT_SERVER,
-            "nickname": "",
-            "msgtypes": [],
-            "include_directed": False,
-            "onlyonce": False,
-            "render_mode": "auto",
-            "layout_mode": "auto",
-            "image_priority": "poster",
-            "card_width": DEFAULT_CARD_WIDTH,
-            "rich_width": DEFAULT_RICH_WIDTH,
-            "body_font_size": DEFAULT_BODY_FONT_SIZE,
-            "html_height": 0,
-            "icon_url": MP_ICON,
-        }
+        return build_form(DEFAULT_SERVER, AGENT_SCOPES_SUPPORTED, REQUEST_EVENT is not None)
 
     # ------------------------------------------------------------------
     # 插件详情页（推送统计 + 最近 30 条记录）
@@ -559,7 +263,7 @@ class MeoWMsg(_PluginBase):
             return []
         return [item for item in history[:HISTORY_LIMIT] if isinstance(item, dict)]
 
-    def _load_confirm(self) -> Optional[dict[str, Any]]:
+    def _load_confirm(self) -> dict[str, Any] | None:
         """读取等待二次确认的清空请求；过期的请求会被立即清理。"""
         pending = self.get_data(HISTORY_CONFIRM_KEY)
         if not isinstance(pending, dict):
@@ -610,7 +314,8 @@ class MeoWMsg(_PluginBase):
             self.save_data("history", [record, *history[:HISTORY_LIMIT - 1]])
 
     def get_page(self) -> list[dict]:
-        """返回插件详情页：状态概览卡片 + 最近推送记录表。"""
+        """展示实例状态、当日推送与最近记录。"""
+        clear_api = f"/plugin/{self.__class__.__name__}/history/clear"
         with self._history_lock:
             stats = self._load_stats()
             history = self._load_history()
@@ -619,11 +324,19 @@ class MeoWMsg(_PluginBase):
         layout = {"rich": "富文本优先", "text": "始终纯文本"}.get(
             self._render_mode, layout_map.get(self._layout_mode, "智能双布局")
         )
-        ready = self.get_state()
-
+        now = datetime.now()
+        if not self._enabled:
+            state, color = "未启用", "secondary"
+        elif not self._endpoint:
+            state, color = "检查配置", "warning"
+        elif not self._in_send_window(now):
+            state, color = "时段外", "warning"
+        else:
+            state, color = "运行中", "success"
+        today, partial = day_count(stats, history, now.date().isoformat(), HISTORY_LIMIT)
         summary_cards = [
-            ("服务状态", "运行中" if ready else "未就绪", "success" if ready else "warning"),
-            ("绑定昵称", self._nickname or "未配置", "primary"),
+            ("自动转发", state, color),
+            ("今日推送", f"{today}+" if partial else str(today), "primary"),
             ("图文版式", layout, "info"),
             ("成功 / 失败", f"{stats['success']} / {stats['failed']}", "success" if stats["failed"] == 0 else "error"),
         ]
@@ -659,6 +372,13 @@ class MeoWMsg(_PluginBase):
             for label, value, color in summary_cards
         ]
 
+        message_filter = "全部类型" if not self._msgtypes else f"已选 {len(self._msgtypes)} 类"
+        agent = {"admin": "仅管理员", "agent_chat": "已授权成员及管理员", "off": "已关闭"}[self._agent_access]
+        overview = " · ".join((
+            message_filter,
+            "跟随全局时段" if self._follow_send_time else "全天转发",
+            f"智能体{agent}",
+        ))
         if pending:
             # 二次确认：只有第一步登记过请求，才会出现永久删除入口
             count = pending["count"]
@@ -692,7 +412,7 @@ class MeoWMsg(_PluginBase):
                                 "text": "确认删除",
                                 "events": {
                                     "click": {
-                                        "api": "/plugin/MeoWMsg/history/clear/confirm",
+                                        "api": f"{clear_api}/confirm",
                                         "method": "POST",
                                         "params": {},
                                     }
@@ -707,7 +427,7 @@ class MeoWMsg(_PluginBase):
                                 "text": "取消",
                                 "events": {
                                     "click": {
-                                        "api": "/plugin/MeoWMsg/history/clear/cancel",
+                                        "api": f"{clear_api}/cancel",
                                         "method": "POST",
                                         "params": {},
                                     }
@@ -733,7 +453,7 @@ class MeoWMsg(_PluginBase):
                         # 详情页由 PageRender 渲染，只执行节点 events 映射，不执行 props.onclick 字符串
                         "events": {
                             "click": {
-                                "api": "/plugin/MeoWMsg/history/clear",
+                                "api": clear_api,
                                 "method": "POST",
                                 "params": {},
                             }
@@ -754,72 +474,7 @@ class MeoWMsg(_PluginBase):
             }
 
         if history:
-            rows = []
-            for item in history:
-                ok = bool(item.get("ok"))
-                mode_text = item.get("mode") or "-"
-                if item.get("height"):
-                    mode_text = f"{mode_text} ({item['height']}px)"
-                rows.append(
-                    {
-                        "component": "tr",
-                        "content": [
-                            {"component": "td", "props": {"class": "text-no-wrap"}, "text": item.get("time", "-")},
-                            {
-                                "component": "td",
-                                "content": [
-                                    {
-                                        "component": "VChip",
-                                        "props": {"size": "x-small", "color": "primary", "variant": "tonal"},
-                                        "text": item.get("category", "其它"),
-                                    }
-                                ],
-                            },
-                            {"component": "td", "text": item.get("title", "-")},
-                            {"component": "td", "props": {"class": "text-no-wrap"}, "text": mode_text},
-                            {
-                                "component": "td",
-                                "props": {"class": "text-no-wrap"},
-                                "content": [
-                                    {
-                                        "component": "VChip",
-                                        "props": {
-                                            "size": "x-small",
-                                            "color": "success" if ok else "error",
-                                            "variant": "flat",
-                                        },
-                                        "text": "已受理" if ok else (item.get("detail") or "失败"),
-                                    }
-                                ],
-                            },
-                        ],
-                    }
-                )
-            history_body = [
-                toolbar,
-                {
-                    "component": "VTable",
-                    "props": {"hover": True, "density": "comfortable"},
-                    "content": [
-                        {
-                            "component": "thead",
-                            "content": [
-                                {
-                                    "component": "tr",
-                                    "content": [
-                                        {"component": "th", "text": "时间"},
-                                        {"component": "th", "text": "分类"},
-                                        {"component": "th", "text": "标题"},
-                                        {"component": "th", "text": "版式"},
-                                        {"component": "th", "text": "状态"},
-                                    ],
-                                }
-                            ],
-                        },
-                        {"component": "tbody", "content": rows},
-                    ],
-                }
-            ]
+            history_body = [toolbar, *(history_entry(item) for item in history)]
         else:
             history_body = [toolbar]
             history_body.append(
@@ -834,27 +489,8 @@ class MeoWMsg(_PluginBase):
             )
 
         return [
-            {
-                "component": "VAlert",
-                "props": {"type": "info", "variant": "tonal", "class": "mb-4", "title": "MeoW 插件仓库已更名"},
-                "content": [
-                    {
-                        "component": "span",
-                        "text": "如果插件市场里还保存着 MoviePilot-Plugins-MeoW，请把这一项替换为下方地址，保存后刷新市场。",
-                    },
-                    {
-                        "component": "a",
-                        "props": {
-                            "href": PLUGIN_REPO_URL,
-                            "target": "_blank",
-                            "rel": "noopener noreferrer",
-                            "style": "display:block;overflow-wrap:anywhere",
-                        },
-                        "text": PLUGIN_REPO_URL,
-                    },
-                ],
-            },
             {"component": "VRow", "content": card_cols},
+            {"component": "div", "props": {"class": "text-caption text-medium-emphasis mt-4"}, "text": overview},
             {
                 "component": "VRow",
                 "props": {"class": "mt-2"},
@@ -869,8 +505,13 @@ class MeoWMsg(_PluginBase):
                                 "content": [
                                     {
                                         "component": "VCardTitle",
-                                        "props": {"class": "text-subtitle-1"},
-                                        "text": f"最近推送记录（最多保留 {HISTORY_LIMIT} 条 · 最近更新 {stats['last_time']}）",
+                                        "props": {"class": "text-subtitle-1 text-wrap"},
+                                        "text": "最近推送",
+                                    },
+                                    {
+                                        "component": "VCardSubtitle",
+                                        "props": {"class": "text-caption text-wrap mb-2"},
+                                        "text": f"最近更新 {stats['last_time']}",
                                     },
                                     {"component": "VCardText", "content": history_body},
                                 ],
@@ -923,7 +564,8 @@ class MeoWMsg(_PluginBase):
             title=attrs["title"],
             icon=self.plugin_icon,
             server_label=server_label,
-            nickname=self._nickname,
+            bound=bool(self._nickname),
+            config_link=self._config_link(),
             render_mode=self._render_mode,
             layout_mode=self._layout_mode,
             card_width=self._card_width,
@@ -970,12 +612,11 @@ class MeoWMsg(_PluginBase):
     # V3 插件 API
     # ------------------------------------------------------------------
     def get_api(self) -> list[dict[str, Any]]:
-        return [
+        routes = [
             {
                 "path": "/history",
                 "endpoint": self.api_history,
                 "methods": ["GET"],
-                "auth": "bear",
                 "summary": "获取 MeoW 推送统计与历史",
                 "description": "返回插件运行状态、累计成功/失败计数及最近推送记录",
             },
@@ -983,7 +624,6 @@ class MeoWMsg(_PluginBase):
                 "path": "/history/clear",
                 "endpoint": self.api_clear_history,
                 "methods": ["POST"],
-                "auth": "bear",
                 "summary": "登记清空推送记录请求",
                 "description": "第一步：登记推送记录与统计的清空请求，等待用户在详情页二次确认",
             },
@@ -991,7 +631,6 @@ class MeoWMsg(_PluginBase):
                 "path": "/history/clear/confirm",
                 "endpoint": self.api_confirm_clear_history,
                 "methods": ["POST"],
-                "auth": "bear",
                 "summary": "确认清空推送记录",
                 "description": "第二步：确认后永久删除推送记录并重置成功/失败统计和最近更新时间",
             },
@@ -999,7 +638,6 @@ class MeoWMsg(_PluginBase):
                 "path": "/history/clear/cancel",
                 "endpoint": self.api_cancel_clear_history,
                 "methods": ["POST"],
-                "auth": "bear",
                 "summary": "取消清空推送记录",
                 "description": "取消尚未确认的清空请求，推送记录保持不变",
             },
@@ -1007,11 +645,11 @@ class MeoWMsg(_PluginBase):
                 "path": "/send",
                 "endpoint": self.api_send,
                 "methods": ["POST"],
-                "auth": "bear",
                 "summary": "通过 MeoW 发送通知",
                 "description": "使用当前插件配置向 MeoW 推送一条富文本、图文或纯文本通知",
             },
         ]
+        return [{**route, "auth": "bear", "dependencies": [Depends(require_admin)]} for route in routes]
 
     def api_history(self) -> Response:
         with self._history_lock:
@@ -1026,6 +664,9 @@ class MeoWMsg(_PluginBase):
                 "card_width": self._card_width,
                 "rich_width": self._rich_width,
                 "body_font_size": self._body_font_size,
+                "agent_access": self._agent_access,
+                "notify_requests": self._notify_requests,
+                "follow_send_time": self._follow_send_time,
                 "stats": {key: stats[key] for key in EMPTY_STATS},
                 "history": history,
             },
@@ -1096,9 +737,9 @@ class MeoWMsg(_PluginBase):
     # ------------------------------------------------------------------
     # V3 AI 智能体工具扩展
     # ------------------------------------------------------------------
-    def get_agent_tools(self) -> list[Type]:
+    def get_agent_tools(self) -> list[type]:
         """向 MoviePilot V3 AI 智能体注册 MeoW 推送工具。"""
-        if not self.get_state():
+        if not self.get_state() or self._agent_access == "off":
             return []
         try:
             from app.agent.tools.base import MoviePilotTool
@@ -1106,18 +747,25 @@ class MeoWMsg(_PluginBase):
             return []
 
         plugin = self
+        revision = self._config_revision
+        allow_members = self._agent_access == "agent_chat" and AGENT_SCOPES_SUPPORTED
+        instance = self.__class__.__name__
 
         class SendMeoWNoticeTool(MoviePilotTool):
             """向用户手机推送 MeoW 通知。"""
 
-            name: str = "send_meow_notice"
+            name: str = "send_meow_notice" if instance == "MeoWMsg" else f"send_meow_notice_{instance}"
+            require_admin: bool = not allow_members
+            required_channel_scopes: ClassVar[tuple[str, ...]] = ("agent_chat",) if allow_members else ()
+            sends_message: bool = True
+            tags: list[str] = ["write", "message"] if allow_members else ["write", "message", "admin"]
             description: str = (
-                "向插件配置的固定 MeoW 昵称发送通知。此昵称不会随当前会话用户变化。"
+                f"向 {instance} 配置的固定 MeoW 昵称发送通知。此昵称不会随当前会话用户变化。"
                 "用户要求推送到 MeoW 时调用。结果未确认时请先让用户查看 App，避免重复推送。"
             )
-            args_schema: Type[BaseModel] = MeoWNoticeInput
+            args_schema: type[BaseModel] = MeoWNoticeInput
 
-            def get_tool_message(self, **kwargs) -> Optional[str]:
+            def get_tool_message(self, **kwargs) -> str | None:
                 title = clean(kwargs.get("title")) or "MoviePilot 通知"
                 return f"正在通过 MeoW 推送通知：{title}"
 
@@ -1132,10 +780,13 @@ class MeoWMsg(_PluginBase):
             ) -> str:
                 if not plugin.get_state():
                     return "MeoW 插件未启用或未配置有效昵称"
+                if revision != plugin._config_revision:
+                    return "MeoW 配置已更新，请重新获取工具后再发送"
                 result = await asyncio.to_thread(
                     plugin._deliver,
                     {"title": title, "text": text, "image": image, "link": link},
                     category or "智能体",
+                    expected_revision=revision,
                 )
                 return result.message
 
@@ -1144,32 +795,62 @@ class MeoWMsg(_PluginBase):
     # ------------------------------------------------------------------
     # V3 通知事件监听与发送核心
     # ------------------------------------------------------------------
+    def _in_send_window(self, now: datetime) -> bool:
+        if not self._follow_send_time:
+            return True
+        return in_send_window(self.systemconfig.get(SystemConfigKey.NotificationSendTime), now)
+
+    def _accepts_type_and_time(self, key: str) -> bool:
+        return (not self._msgtypes or key in self._msgtypes) and self._in_send_window(datetime.now())
+
+    @eventmanager.register([REQUEST_EVENT] if REQUEST_EVENT is not None else [])
+    def notify_request(self, event: Event) -> None:
+        """仅提醒首次登记的待审批申请，绝不转发原始身份、审批回执或修改授权。"""
+        if not self.get_state() or not self._notify_requests:
+            return
+        data = as_mapping(event.event_data)
+        if data.get("action") != "requested" or data.get("status") != "pending" or data.get("reused"):
+            return
+        if not self._accepts_type_and_time(MessageType.Plugin.name):
+            return
+        channel = next((c.value for c in NotificationChannel if c.value == data.get("channel")), "")
+        self._deliver({
+            "title": "MoviePilot 有新的渠道授权申请",
+            "text": (f"渠道：{channel}\n" if channel else "") + "请在「消息 & 交互 → 渠道授权」中核对并处理。",
+        }, "渠道授权")
+
     @eventmanager.register(EventType.NoticeMessage)
     def send(self, event: Event) -> None:
         """接收同步及异步通知链发出的 NoticeMessage。"""
         if not self.get_state():
             return
-        outer = as_mapping(event.event_data)
+        raw = event.event_data
+        nested = raw.get("message") if isinstance(raw, Mapping) else getattr(raw, "message", None)
+        # 原生 Message 的运行时个人路由标记会在 model_dump 时丢失。
+        if any(getattr(item, "notification_route_scope", None) == "user" for item in (raw, nested)):
+            return
+        outer = as_mapping(raw)
         inner = as_mapping(outer.get("message"))
         for part in (outer, inner):
-            if part.get("private_delivery"):
+            if not allows_event(part, include_directed=self._include_directed):
                 return
-            directed = (
-                part.get("channel")
-                or part.get("source")
-                or part.get("userid") is not None
-                or (part.get("username") and str(part["username"]) != settings.SUPERUSER)
-            )
-            if directed and not self._include_directed:
-                return
-        data = {**outer, **inner} if inner else outer
         key, label = message_type(
-            inner.get("mtype") or inner.get("type") or outer.get("type") or outer.get("mtype")
+            inner.get("mtype") or inner.get("type") or outer.get("mtype") or outer.get("type")
         )
         if not key:
-            key, label = message_type(MessageType.Other)
-        if self._msgtypes and key not in self._msgtypes:
+            key, label = message_type(MessageType.Plugin)
+        if not self._accepts_type_and_time(key):
             return
+        if any(part.get("subscription_owner_identity") is not None for part in (outer, inner)):
+            from app.sdk.services import ServiceConfigHelper
+
+            mtype = MessageType.__members__.get(key)
+            if not mtype:
+                return
+            action = ServiceConfigHelper.get_notification_switch(mtype)
+            if not all(allows_owner(part, action) for part in (outer, inner)):
+                return
+        data = {**outer, **inner} if inner else outer
         self._deliver(data, label)
 
     def _deliver(
@@ -1179,9 +860,13 @@ class MeoWMsg(_PluginBase):
         *,
         render_mode: str | None = None,
         layout_mode: str | None = None,
+        expected_revision: int | None = None,
     ) -> Response:
         """先选择预计可发送的版本。仅在明确触发 413 时重试，整条通知只记一次。"""
         url = self._endpoint
+        # 工具可能在排队等待线程时被停用、撤权或更换收件人。
+        if expected_revision is not None and expected_revision != self._config_revision:
+            return Response(success=False, message="MeoW 配置已更新，请重新获取工具后再发送")
         if not url:
             logger.warning("MeoW 发送失败，请检查服务器地址和昵称")
             return Response(success=False, message="请检查 MeoW 服务器地址和昵称")
@@ -1195,7 +880,7 @@ class MeoWMsg(_PluginBase):
             rich_width=self._rich_width,
             body_font_size=self._body_font_size,
             html_height=self._html_height,
-            icon_url=self._icon_url,
+            icon_url=(web_url(data.get("icon")) or MP_ICON) if self._icon_url == MP_ICON else self._icon_url,
         )
         if notice is None:
             return Response(success=False, message="没有可发送的通知内容")
